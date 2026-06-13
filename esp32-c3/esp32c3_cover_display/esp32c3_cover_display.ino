@@ -19,12 +19,15 @@ constexpr const char *VISUALIZER_TOPIC = "iotstack/shairport/visualizer";
 
 constexpr uint32_t DISPLAY_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5min
 constexpr uint32_t VISUALIZER_STALE_MS = 250;
-constexpr uint32_t VISUALIZER_RENDER_INTERVAL_MS = 50;
+constexpr uint32_t VISUALIZER_RENDER_INTERVAL_MS = 33;
 constexpr uint32_t VISUALIZER_DIAG_INTERVAL_MS = 5000;
 constexpr uint32_t VISUALIZER_GAP_WARN_MS = 150;
 constexpr uint8_t VISUALIZER_BIN_COUNT = 16;
 constexpr uint8_t VISUALIZER_MAX_VALUE = 63;
 constexpr uint8_t VISUALIZER_NOISE_FLOOR = 2;
+constexpr int16_t VISUALIZER_VALUE_SCALE = 16;
+constexpr uint8_t VISUALIZER_ATTACK_NUM = 13;
+constexpr uint8_t VISUALIZER_RELEASE_NUM = 4;
 // ESP32-C3 I2C pins
 constexpr int I2C_SDA_PIN = 8;
 constexpr int I2C_SCL_PIN = 9;
@@ -83,11 +86,13 @@ static DisplayView activeView = VIEW_MEDIA;
 
 // Visualizer
 static uint8_t visualizerTargetBins[VISUALIZER_BIN_COUNT] = {0};
+static int16_t visualizerDisplayBins[VISUALIZER_BIN_COUNT] = {0};
 static uint8_t visualizerRms = 0;
 static uint8_t visualizerPeak = 0;
 static uint32_t visualizerLastPayloadMs = 0;
 static bool visualizerFrameVisible = false;
 static bool visualizerFrameDirty = false;
+static bool visualizerAnimating = false;
 static uint32_t visualizerLastRenderMs = 0;
 static bool visualizerPayloadHasSeq = false;
 static int32_t visualizerPayloadSeq = -1;
@@ -131,6 +136,7 @@ void logPayloadPreview(const uint8_t *payload, size_t length);
 void drawMediaView();
 void drawVisualizerView(uint32_t now);
 void drawVisualizerBars(bool audioLive);
+uint8_t visualizerTargetValue(uint8_t index, bool audioLive);
 void clearVisualizerLevels(bool blankDisplay = false);
 void blankVisualizerDisplay();
 bool parseVisualizerPayload(const uint8_t *payload, size_t length);
@@ -273,7 +279,8 @@ void loop() {
   }
 
   if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping &&
-      visualizerFrameDirty && (now - visualizerLastRenderMs) >= VISUALIZER_RENDER_INTERVAL_MS) {
+      (visualizerFrameDirty || visualizerAnimating) &&
+      (now - visualizerLastRenderMs) >= VISUALIZER_RENDER_INTERVAL_MS) {
     drawVisualizerView(now);
     needsRedraw = false;
   }
@@ -639,6 +646,7 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
     playbackActive = true;
     if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping) {
       visualizerFrameDirty = true;
+      visualizerAnimating = true;
       needsRedraw = false;
     }
   } else {
@@ -837,11 +845,56 @@ void drawVisualizerView(uint32_t now) {
 }
 
 void drawVisualizerBars(bool audioLive) {
-  constexpr uint8_t barWidth = 5;
-  constexpr uint8_t barPitch = 7;
-  constexpr uint8_t startX = 9;
-  constexpr uint8_t baseY = 63;
-  constexpr uint8_t maxBarHeight = 57;
+  constexpr uint8_t barWidth = 6;
+  constexpr uint8_t barPitch = 8;
+  constexpr uint8_t startX = 1;
+  constexpr uint8_t centerY = 32;
+  constexpr uint8_t maxHalfHeight = 31;
+  bool stillAnimating = false;
+
+  for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
+    const int16_t target = static_cast<int16_t>(visualizerTargetValue(i, audioLive)) * VISUALIZER_VALUE_SCALE;
+    int16_t current = visualizerDisplayBins[i];
+    const int16_t diff = target - current;
+
+    if (diff > 0) {
+      int16_t step = (diff * VISUALIZER_ATTACK_NUM + 15) / 16;
+      if (step < 1) step = 1;
+      current += step;
+      if (current > target) current = target;
+    } else if (diff < 0) {
+      int16_t step = ((-diff) * VISUALIZER_RELEASE_NUM + 15) / 16;
+      if (step < 1) step = 1;
+      current -= step;
+      if (current < target) current = target;
+    }
+
+    if (abs(target - current) > 1) {
+      stillAnimating = true;
+    }
+    visualizerDisplayBins[i] = current;
+
+    const uint8_t value = constrain((current + (VISUALIZER_VALUE_SCALE / 2)) / VISUALIZER_VALUE_SCALE, 0, VISUALIZER_MAX_VALUE);
+    const uint8_t halfHeight = map(value, 0, VISUALIZER_MAX_VALUE, 0, maxHalfHeight);
+    if (halfHeight < 2) {
+      continue;
+    }
+
+    const uint8_t x = startX + i * barPitch;
+    const uint8_t top = centerY - halfHeight;
+    const uint8_t totalHeight = halfHeight * 2;
+    const uint8_t radius = totalHeight < 6 ? totalHeight / 2 : 3;
+    u8g2.drawRBox(x, top, barWidth, totalHeight, radius);
+  }
+
+  visualizerAnimating = stillAnimating;
+}
+
+uint8_t visualizerTargetValue(uint8_t index, bool audioLive) {
+  if (!audioLive) {
+    return 0;
+  }
+
   const float bassBoost[VISUALIZER_BIN_COUNT] = {
     1.45f, 1.35f, 1.24f, 1.14f,
     1.05f, 0.99f, 0.94f, 0.90f,
@@ -849,54 +902,35 @@ void drawVisualizerBars(bool audioLive) {
     0.76f, 0.74f, 0.72f, 0.70f
   };
 
-  for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
-    float target = 0.0f;
-    if (audioLive) {
-      int raw = visualizerTargetBins[i] - VISUALIZER_NOISE_FLOOR;
-      if (raw < 0) raw = 0;
-
-      // Soft-knee compression keeps loud bins responsive without letting one side pin full height.
-      const float normalized = raw / static_cast<float>(VISUALIZER_MAX_VALUE - VISUALIZER_NOISE_FLOOR);
-      target = sqrtf(normalized) * VISUALIZER_MAX_VALUE * bassBoost[i];
-
-      if (visualizerRms < 8) {
-        target *= 0.45f + visualizerRms * 0.07f;
-      }
-      if (target > VISUALIZER_MAX_VALUE) {
-        target = VISUALIZER_MAX_VALUE;
-      }
-    }
-
-    const uint8_t value = constrain(static_cast<int>(target + 0.5f), 0, VISUALIZER_MAX_VALUE);
-    const uint8_t height = map(value, 0, VISUALIZER_MAX_VALUE, 0, maxBarHeight);
-    if (height == 0) {
-      continue;
-    }
-
-    const uint8_t x = startX + i * barPitch;
-    const uint8_t top = baseY - height + 1;
-    u8g2.drawBox(x, top, barWidth, height);
-
-    u8g2.setDrawColor(0);
-    for (int16_t y = baseY - 3; y > top; y -= 5) {
-      u8g2.drawHLine(x, y, barWidth);
-    }
-    if (height > 2) {
-      u8g2.drawPixel(x, top);
-      u8g2.drawPixel(x + barWidth - 1, top);
-    }
-    u8g2.setDrawColor(1);
+  int raw = visualizerTargetBins[index] - VISUALIZER_NOISE_FLOOR;
+  if (raw < 0) raw = 0;
+  if (raw <= 1) {
+    return 0;
   }
+
+  const float normalized = raw / static_cast<float>(VISUALIZER_MAX_VALUE - VISUALIZER_NOISE_FLOOR);
+  float target = sqrtf(normalized) * VISUALIZER_MAX_VALUE * bassBoost[index];
+
+  if (visualizerRms < 8) {
+    target *= 0.45f + visualizerRms * 0.07f;
+  }
+  if (target > VISUALIZER_MAX_VALUE) {
+    target = VISUALIZER_MAX_VALUE;
+  }
+
+  return constrain(static_cast<int>(target + 0.5f), 0, VISUALIZER_MAX_VALUE);
 }
 
 void clearVisualizerLevels(bool blankDisplay) {
   for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
     visualizerTargetBins[i] = 0;
+    visualizerDisplayBins[i] = 0;
   }
   visualizerRms = 0;
   visualizerPeak = 0;
   visualizerLastPayloadMs = 0;
   visualizerFrameDirty = false;
+  visualizerAnimating = false;
 
   if (blankDisplay) {
     blankVisualizerDisplay();
@@ -910,6 +944,7 @@ void blankVisualizerDisplay() {
   }
   visualizerFrameVisible = false;
   visualizerFrameDirty = false;
+  visualizerAnimating = false;
 }
 
 void updateDisplayPower(bool wake) {

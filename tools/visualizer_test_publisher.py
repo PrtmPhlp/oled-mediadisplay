@@ -115,7 +115,6 @@ def run(args):
     except KeyboardInterrupt:
         pass
     finally:
-        seq += 1
         publish(
             client,
             args.topic,
