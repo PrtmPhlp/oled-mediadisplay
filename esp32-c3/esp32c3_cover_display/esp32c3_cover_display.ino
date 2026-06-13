@@ -82,6 +82,7 @@ static uint8_t visualizerTargetBins[VISUALIZER_BIN_COUNT] = {0};
 static uint8_t visualizerRms = 0;
 static uint8_t visualizerPeak = 0;
 static uint32_t visualizerLastPayloadMs = 0;
+static bool visualizerFrameVisible = false;
 
 // MPU-6050 motion state
 static float baseAx = 0, baseAy = 0, baseAz = 0;
@@ -114,7 +115,8 @@ void logPayloadPreview(const uint8_t *payload, size_t length);
 void drawMediaView();
 void drawVisualizerView(uint32_t now);
 void drawVisualizerBars(bool audioLive);
-void clearVisualizerLevels();
+void clearVisualizerLevels(bool blankDisplay = false);
+void blankVisualizerDisplay();
 bool parseVisualizerPayload(const uint8_t *payload, size_t length);
 bool parseJsonIntField(const String &json, const char *field, int &value);
 bool readAccel(int16_t &ax, int16_t &ay, int16_t &az);
@@ -245,10 +247,11 @@ void loop() {
   const bool shouldBeAwake = displayRemoteEnabled && !timedOut;
   updateDisplayPower(shouldBeAwake);
 
-  if (activeView == VIEW_VISUALIZER && visualizerLastPayloadMs != 0 &&
+  if (activeView == VIEW_VISUALIZER && visualizerFrameVisible && visualizerLastPayloadMs != 0 &&
       (now - visualizerLastPayloadMs) > VISUALIZER_STALE_MS) {
-    clearVisualizerLevels();
-    needsRedraw = true;
+    clearVisualizerLevels(true);
+    logLine("Visualizer blank: stale");
+    needsRedraw = false;
   }
 
   if (shouldBeAwake && needsRedraw) {
@@ -541,8 +544,8 @@ void handlePlaybackEvent(bool started) {
     Serial.println("Playback started");
   } else {
     visualizerMutedUntilPlayback = true;
-    clearVisualizerLevels();
-    needsRedraw = true;
+    clearVisualizerLevels(true);
+    needsRedraw = false;
     Serial.println("Playback ended");
   }
 }
@@ -599,16 +602,21 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
     return;
   }
 
-  visualizerLastPayloadMs = millis();
+  const uint32_t now = millis();
+  visualizerLastPayloadMs = now;
   const bool audioPresent = visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR;
   if (audioPresent && !visualizerMutedUntilPlayback) {
     lastActivityMs = visualizerLastPayloadMs;
     playbackActive = true;
+    if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping) {
+      drawVisualizerView(now);
+      needsRedraw = false;
+    }
   } else {
-    clearVisualizerLevels();
+    clearVisualizerLevels(true);
   }
-  if (activeView == VIEW_VISUALIZER) {
-    needsRedraw = true;
+  if (activeView == VIEW_VISUALIZER && !audioPresent) {
+    needsRedraw = false;
   }
 }
 
@@ -729,9 +737,15 @@ void drawVisualizerView(uint32_t now) {
                          (now - visualizerLastPayloadMs) <= VISUALIZER_STALE_MS &&
                          (visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR);
 
+  if (!audioLive) {
+    blankVisualizerDisplay();
+    return;
+  }
+
   u8g2.clearBuffer();
   drawVisualizerBars(audioLive);
   u8g2.sendBuffer();
+  visualizerFrameVisible = true;
 }
 
 void drawVisualizerBars(bool audioLive) {
@@ -787,13 +801,25 @@ void drawVisualizerBars(bool audioLive) {
   }
 }
 
-void clearVisualizerLevels() {
+void clearVisualizerLevels(bool blankDisplay) {
   for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
     visualizerTargetBins[i] = 0;
   }
   visualizerRms = 0;
   visualizerPeak = 0;
   visualizerLastPayloadMs = 0;
+
+  if (blankDisplay) {
+    blankVisualizerDisplay();
+  }
+}
+
+void blankVisualizerDisplay() {
+  if (activeView == VIEW_VISUALIZER && !displaySleeping) {
+    u8g2.clearBuffer();
+    u8g2.sendBuffer();
+  }
+  visualizerFrameVisible = false;
 }
 
 void updateDisplayPower(bool wake) {
