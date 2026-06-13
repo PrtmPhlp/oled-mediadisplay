@@ -17,14 +17,12 @@ constexpr const char *VISUALIZER_TOPIC = MQTT_VISUALIZER_TOPIC;
 constexpr const char *VISUALIZER_TOPIC = "iotstack/shairport/visualizer";
 #endif
 
+constexpr const char *FIRMWARE_TAG = "oled-viz-nosourceguard-emptyframe-20260613";
 constexpr uint32_t DISPLAY_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5min
 constexpr uint32_t VISUALIZER_STALE_MS = 250;
-constexpr uint32_t VISUALIZER_SOURCE_STALE_MS = 400;
-constexpr uint32_t VISUALIZER_SUBSCRIBE_DRAIN_MS = 800;
 constexpr uint32_t VISUALIZER_RENDER_INTERVAL_MS = 33;
 constexpr uint32_t VISUALIZER_DIAG_INTERVAL_MS = 5000;
 constexpr uint32_t VISUALIZER_GAP_WARN_MS = 150;
-constexpr uint8_t VISUALIZER_SOURCE_RESYNC_DROPS = 50;
 constexpr uint8_t VISUALIZER_BIN_COUNT = 16;
 constexpr uint8_t VISUALIZER_MAX_VALUE = 63;
 constexpr uint8_t VISUALIZER_NOISE_FLOOR = 2;
@@ -101,20 +99,12 @@ static bool visualizerFrameDirty = false;
 static bool visualizerAnimating = false;
 static bool visualizerSubscribed = false;
 static bool pendingVisualizerLogAvailable = false;
-static uint8_t visualizerConsecutiveStaleSourceDrops = 0;
 static uint32_t visualizerLastRenderMs = 0;
-static uint32_t visualizerSubscribeDrainUntilMs = 0;
 static bool visualizerPayloadHasSeq = false;
 static int32_t visualizerPayloadSeq = -1;
-static bool visualizerPayloadHasTs = false;
-static int64_t visualizerPayloadSourceMs = 0;
-static bool visualizerClockOffsetSet = false;
-static int64_t visualizerClockOffsetMs = 0;
-static uint32_t visualizerLastStaleDropLogMs = 0;
 static uint32_t visualizerDiagPackets = 0;
 static uint32_t visualizerDiagSeqDrops = 0;
 static uint32_t visualizerDiagSlowFrames = 0;
-static uint32_t visualizerDiagStaleSourceDrops = 0;
 static uint32_t visualizerDiagMaxGapMs = 0;
 static uint32_t visualizerLastArrivalMs = 0;
 static uint32_t visualizerLastDiagMs = 0;
@@ -162,7 +152,6 @@ void resetVisualizerLiveTiming();
 void syncVisualizerSubscription();
 bool parseVisualizerPayload(const uint8_t *payload, size_t length);
 bool parseJsonIntField(const char *json, const char *field, int &value);
-bool parseJsonTimestampMillisField(const char *json, const char *field, int64_t &value);
 const char *findJsonField(const char *json, const char *field);
 bool topicEndsWith(const char *topic, const char *suffix);
 void recordVisualizerDiagnostics(uint32_t now);
@@ -201,6 +190,7 @@ void logf(const char *format, ...) {
 void setup() {
   Serial.begin(115200);
   delay(100);
+  Serial.printf("Firmware: %s\n", FIRMWARE_TAG);
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   Wire.setClock(400000);
@@ -298,9 +288,9 @@ void loop() {
 
   if (activeView == VIEW_VISUALIZER && visualizerFrameVisible && visualizerLastPayloadMs != 0 &&
       (now - visualizerLastPayloadMs) > VISUALIZER_STALE_MS) {
-    clearVisualizerLevels(true);
+    clearVisualizerLevels(false);
+    visualizerFrameDirty = true;
     logLine("Visualizer blank: stale");
-    needsRedraw = false;
   }
 
   if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping &&
@@ -434,8 +424,8 @@ void syncVisualizerSubscription() {
   const bool shouldSubscribe = activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping;
   if (shouldSubscribe && !visualizerSubscribed) {
     resetVisualizerLiveTiming();
-    clearVisualizerLevels(true);
-    visualizerSubscribeDrainUntilMs = millis() + VISUALIZER_SUBSCRIBE_DRAIN_MS;
+    clearVisualizerLevels(false);
+    visualizerFrameDirty = true;
     mqttClient.subscribe(VISUALIZER_TOPIC);
     visualizerSubscribed = true;
     logLine("Visualizer MQTT subscribed");
@@ -636,8 +626,13 @@ void handlePlaybackEvent(bool started) {
     Serial.println("Playback started");
   } else {
     visualizerMutedUntilPlayback = true;
-    clearVisualizerLevels(true);
-    needsRedraw = false;
+    clearVisualizerLevels(false);
+    if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping) {
+      visualizerFrameDirty = true;
+      needsRedraw = false;
+    } else {
+      needsRedraw = true;
+    }
     Serial.println("Playback ended");
   }
 }
@@ -701,68 +696,8 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
   }
 
   const uint32_t now = millis();
-
-  if (visualizerSubscribeDrainUntilMs != 0) {
-    if (static_cast<int32_t>(now - visualizerSubscribeDrainUntilMs) < 0) {
-      clearVisualizerLevels(true);
-      return;
-    }
-
-    visualizerSubscribeDrainUntilMs = 0;
-    visualizerClockOffsetSet = false;
-    visualizerClockOffsetMs = 0;
-    visualizerConsecutiveStaleSourceDrops = 0;
-    visualizerLastArrivalMs = 0;
-    visualizerLastSeq = -1;
-    visualizerDiagPackets = 0;
-    visualizerDiagSeqDrops = 0;
-    visualizerDiagSlowFrames = 0;
-    visualizerDiagStaleSourceDrops = 0;
-    visualizerDiagMaxGapMs = 0;
-    visualizerLastDiagMs = 0;
-  }
-
   visualizerLastPayloadMs = now;
   recordVisualizerDiagnostics(now);
-
-  if (visualizerPayloadHasTs) {
-    const int64_t observedOffsetMs = static_cast<int64_t>(now) - visualizerPayloadSourceMs;
-    if (!visualizerClockOffsetSet || observedOffsetMs < visualizerClockOffsetMs) {
-      visualizerClockOffsetMs = observedOffsetMs;
-      visualizerClockOffsetSet = true;
-    }
-
-    int64_t sourceAgeMs = observedOffsetMs - visualizerClockOffsetMs;
-    if (sourceAgeMs < -1000) {
-      visualizerClockOffsetMs = static_cast<int64_t>(now) - visualizerPayloadSourceMs;
-      sourceAgeMs = 0;
-    }
-    if (sourceAgeMs > static_cast<int64_t>(VISUALIZER_SOURCE_STALE_MS)) {
-      visualizerDiagStaleSourceDrops++;
-      visualizerConsecutiveStaleSourceDrops++;
-
-      if (visualizerConsecutiveStaleSourceDrops >= VISUALIZER_SOURCE_RESYNC_DROPS) {
-        visualizerClockOffsetMs = observedOffsetMs;
-        visualizerClockOffsetSet = true;
-        visualizerConsecutiveStaleSourceDrops = 0;
-        queueVisualizerLogf("Viz source resync: age=%ldms seq=%ld",
-                            static_cast<long>(sourceAgeMs),
-                            static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1));
-      } else {
-        clearVisualizerLevels(true);
-        needsRedraw = false;
-        if (sourceAgeMs > 1000 && (now - visualizerLastStaleDropLogMs) > 1000) {
-          visualizerLastStaleDropLogMs = now;
-          queueVisualizerLogf("Viz drop stale source: age=%ldms seq=%ld",
-                              static_cast<long>(sourceAgeMs),
-                              static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1));
-        }
-        return;
-      }
-    }
-  }
-
-  visualizerConsecutiveStaleSourceDrops = 0;
 
   const bool audioPresent = visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR;
   if (audioPresent && !visualizerMutedUntilPlayback) {
@@ -774,7 +709,10 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
       needsRedraw = false;
     }
   } else {
-    clearVisualizerLevels(true);
+    clearVisualizerLevels(false);
+    if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping) {
+      visualizerFrameDirty = true;
+    }
   }
   if (activeView == VIEW_VISUALIZER && !audioPresent) {
     needsRedraw = false;
@@ -818,11 +756,10 @@ void recordVisualizerDiagnostics(uint32_t now) {
     visualizerLastDiagMs = now;
   } else if ((now - visualizerLastDiagMs) >= VISUALIZER_DIAG_INTERVAL_MS) {
     const uint32_t age = visualizerLastPayloadMs == 0 ? 0 : now - visualizerLastPayloadMs;
-    queueVisualizerLogf("Viz diag: pkts=%lu seq=%ld drops=%lu stale=%lu slow=%lu maxgap=%lums age=%lums rssi=%d",
+    queueVisualizerLogf("Viz diag: pkts=%lu seq=%ld drops=%lu slow=%lu maxgap=%lums age=%lums rssi=%d",
                         static_cast<unsigned long>(visualizerDiagPackets),
                         static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1),
                         static_cast<unsigned long>(visualizerDiagSeqDrops),
-                        static_cast<unsigned long>(visualizerDiagStaleSourceDrops),
                         static_cast<unsigned long>(visualizerDiagSlowFrames),
                         static_cast<unsigned long>(visualizerDiagMaxGapMs),
                         static_cast<unsigned long>(age),
@@ -830,7 +767,6 @@ void recordVisualizerDiagnostics(uint32_t now) {
     visualizerDiagPackets = 0;
     visualizerDiagSeqDrops = 0;
     visualizerDiagSlowFrames = 0;
-    visualizerDiagStaleSourceDrops = 0;
     visualizerDiagMaxGapMs = 0;
     visualizerLastDiagMs = now;
   }
@@ -953,14 +889,13 @@ void drawVisualizerView(uint32_t now) {
                          (now - visualizerLastPayloadMs) <= VISUALIZER_STALE_MS &&
                          (visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR);
 
-  if (!audioLive) {
-    blankVisualizerDisplay();
-    return;
-  }
-
   u8g2.clearBuffer();
   drawVisualizerTitle();
-  drawVisualizerBars(audioLive);
+  if (audioLive) {
+    drawVisualizerBars(true);
+  } else {
+    visualizerAnimating = false;
+  }
   u8g2.sendBuffer();
   visualizerFrameVisible = true;
   visualizerFrameDirty = false;
@@ -1090,21 +1025,13 @@ void clearVisualizerLevels(bool blankDisplay) {
 void resetVisualizerLiveTiming() {
   visualizerPayloadHasSeq = false;
   visualizerPayloadSeq = -1;
-  visualizerPayloadHasTs = false;
-  visualizerPayloadSourceMs = 0;
-  visualizerClockOffsetSet = false;
-  visualizerClockOffsetMs = 0;
-  visualizerConsecutiveStaleSourceDrops = 0;
-  visualizerLastStaleDropLogMs = 0;
   visualizerDiagPackets = 0;
   visualizerDiagSeqDrops = 0;
   visualizerDiagSlowFrames = 0;
-  visualizerDiagStaleSourceDrops = 0;
   visualizerDiagMaxGapMs = 0;
   visualizerLastArrivalMs = 0;
   visualizerLastDiagMs = 0;
   visualizerLastSeq = -1;
-  visualizerSubscribeDrainUntilMs = 0;
   pendingVisualizerLogAvailable = false;
 }
 
@@ -1194,8 +1121,6 @@ bool parseVisualizerPayload(const uint8_t *payload, size_t length) {
 
   visualizerPayloadHasSeq = false;
   visualizerPayloadSeq = -1;
-  visualizerPayloadHasTs = false;
-  visualizerPayloadSourceMs = 0;
   uint8_t parsedBins[VISUALIZER_BIN_COUNT] = {0};
   const char *binsKey = strstr(json, "\"bins\"");
   if (binsKey == nullptr) {
@@ -1260,12 +1185,6 @@ bool parseVisualizerPayload(const uint8_t *payload, size_t length) {
     visualizerPayloadHasSeq = true;
   }
 
-  int64_t timestampMs = 0;
-  if (parseJsonTimestampMillisField(json, "ts", timestampMs)) {
-    visualizerPayloadSourceMs = timestampMs;
-    visualizerPayloadHasTs = true;
-  }
-
   return true;
 }
 
@@ -1315,59 +1234,5 @@ bool parseJsonIntField(const char *json, const char *field, int &value) {
   }
 
   value = static_cast<int>(parsed);
-  return true;
-}
-
-bool parseJsonTimestampMillisField(const char *json, const char *field, int64_t &value) {
-  const char *keyPos = findJsonField(json, field);
-  if (keyPos == nullptr) {
-    return false;
-  }
-
-  const char *pos = strchr(keyPos, ':');
-  if (pos == nullptr) {
-    return false;
-  }
-  pos++;
-  while (*pos == ' ' || *pos == '\t' || *pos == '"') {
-    pos++;
-  }
-
-  int64_t seconds = 0;
-  bool hasDigit = false;
-  while (*pos != '\0') {
-    const char c = *pos;
-    if (c < '0' || c > '9') {
-      break;
-    }
-    hasDigit = true;
-    seconds = seconds * 10 + (c - '0');
-    pos++;
-  }
-
-  if (!hasDigit) {
-    return false;
-  }
-
-  int16_t millisPart = 0;
-  int8_t digits = 0;
-  if (*pos == '.') {
-    pos++;
-    while (*pos != '\0' && digits < 3) {
-      const char c = *pos;
-      if (c < '0' || c > '9') {
-        break;
-      }
-      millisPart = millisPart * 10 + (c - '0');
-      digits++;
-      pos++;
-    }
-    while (digits < 3) {
-      millisPart *= 10;
-      digits++;
-    }
-  }
-
-  value = seconds * 1000 + millisPart;
   return true;
 }
