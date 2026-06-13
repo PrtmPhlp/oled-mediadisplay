@@ -13,3 +13,7 @@ constexpr uint16_t MQTT_PORT = 1883;
 constexpr const char *MQTT_USER = "YOUR_MQTT_USER";
 constexpr const char *MQTT_PASS = "YOUR_MQTT_PASSWORD";
 constexpr const char *MQTT_TOPIC_BASE = "topic/base";
+
+// Optional: override the raw Shairport visualizer JSON topic.
+// Defaults to "iotstack/shairport/visualizer" when this is not defined.
+// #define MQTT_VISUALIZER_TOPIC "iotstack/shairport/visualizer"

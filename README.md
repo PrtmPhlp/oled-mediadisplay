@@ -12,6 +12,7 @@ Display media player metadata (artist, title, cover art) from Shairport Sync via
 - Starfield animation when idle (Python version)
 - Auto-sleep after 5 minutes inactivity
 - OTA updates (ESP32)
+- Full-screen MQTT audio visualizer view (ESP32)
 - Works with Raspberry Pi and ESP32-C3 (SSD1306, SSD1309, SH1106)
 
 ## Components
@@ -39,7 +40,7 @@ sudo systemctl enable --now oled-mediaplayer
 
 ### 2. ESP32-C3 / SSD1309 Display (`esp32-c3/`)
 
-Arduino firmware for ESP32-C3 with SSD1309 OLED (128x64) supporting OTA updates and MQTT control.
+Arduino firmware for ESP32-C3 with SSD1309 OLED (128x64) supporting OTA updates, MQTT control, cover view, and a dedicated visualizer view.
 
 **Setup:**
 1. Copy `credentials.example.h` → `credentials.h` and fill in WiFi and MQTT details
@@ -50,6 +51,16 @@ Arduino firmware for ESP32-C3 with SSD1309 OLED (128x64) supporting OTA updates 
 |-----|----------|
 | GPIO 8 | I2C SDA |
 | GPIO 9 | I2C SCL |
+
+**MQTT View Control:**
+| Topic | Payload | Description |
+|-------|---------|-------------|
+| `<MQTT_TOPIC_BASE>/view/set` | `VISUALIZER` / `MEDIA` | Switch between visualizer and media cover view |
+| `iotstack/shairport/view/set` | `VISUALIZER` / `MEDIA` | Alternative view control topic |
+| `<MQTT_TOPIC_BASE>/view/state` | `VISUALIZER` / `MEDIA` | Retained current view state |
+| `iotstack/shairport/visualizer` | JSON with `bins[16]`, `rms`, `peak`, `rate` | Visualizer input stream |
+
+The firmware publishes Home Assistant MQTT discovery for a `Visualizer View` switch. The visualizer view draws only live audio levels and stays blank when playback stops or no visualizer payload is received.
 
 ---
 

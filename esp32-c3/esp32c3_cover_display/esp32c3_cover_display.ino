@@ -10,7 +10,18 @@
 
 #include "credentials.h"
 
+#ifdef MQTT_VISUALIZER_TOPIC
+constexpr const char *VISUALIZER_TOPIC = MQTT_VISUALIZER_TOPIC;
+#else
+constexpr const char *VISUALIZER_TOPIC = "iotstack/shairport/visualizer";
+#endif
+
 constexpr uint32_t DISPLAY_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5min
+constexpr uint32_t VISUALIZER_STALE_MS = 2000;
+constexpr uint32_t VISUALIZER_FRAME_MS = 40;  // 25 FPS
+constexpr uint8_t VISUALIZER_BIN_COUNT = 16;
+constexpr uint8_t VISUALIZER_MAX_VALUE = 63;
+constexpr uint8_t VISUALIZER_NOISE_FLOOR = 2;
 // ESP32-C3 I2C pins
 constexpr int I2C_SDA_PIN = 8;
 constexpr int I2C_SCL_PIN = 9;
@@ -58,6 +69,22 @@ static uint32_t coverPendingSince = 0;
 // MQTT toggle
 static bool displayRemoteEnabled = true;
 
+enum DisplayView : uint8_t {
+  VIEW_MEDIA,
+  VIEW_VISUALIZER
+};
+
+static DisplayView activeView = VIEW_MEDIA;
+
+// Visualizer
+static uint8_t visualizerTargetBins[VISUALIZER_BIN_COUNT] = {0};
+static float visualizerDrawBins[VISUALIZER_BIN_COUNT] = {0};
+static uint8_t visualizerRms = 0;
+static uint8_t visualizerPeak = 0;
+static uint8_t visualizerPayloadRate = 25;
+static uint32_t visualizerLastPayloadMs = 0;
+static uint32_t visualizerLastFrameMs = 0;
+
 // MPU-6050 motion state
 static float baseAx = 0, baseAy = 0, baseAz = 0;
 static bool motionSensorAvailable = false;
@@ -76,11 +103,21 @@ void handleArtistPayload(const uint8_t *payload, size_t length);
 void handleTitlePayload(const uint8_t *payload, size_t length);
 void handlePlaybackEvent(bool started);
 void handleDisplayControlPayload(const uint8_t *payload, size_t length);
+void handleViewControlPayload(const uint8_t *payload, size_t length);
+void handleVisualizerPayload(const uint8_t *payload, size_t length);
 void publishDisplayState();
+void publishViewDiscovery();
+void publishViewState();
 String truncateTextToWidth(const String &value, int maxWidth);
 void splitTextIntoLines(const String &text, int maxWidth, String &line1, String &line2);
 bool isVowel(char c);
 void logPayloadPreview(const uint8_t *payload, size_t length);
+void drawMediaView();
+void drawVisualizerView(uint32_t now);
+void drawVisualizerBars(bool audioLive);
+void clearVisualizerLevels();
+bool parseVisualizerPayload(const uint8_t *payload, size_t length);
+bool parseJsonIntField(const String &json, const char *field, int &value);
 bool readAccel(int16_t &ax, int16_t &ay, int16_t &az);
 bool initMPU6050();
 void calibrateBaseline();
@@ -163,6 +200,10 @@ void setup() {
       handlePlaybackEvent(false);
     } else if (topicStr.endsWith("/display/set")) {
       handleDisplayControlPayload(payload, length);
+    } else if (topicStr.endsWith("/view/set")) {
+      handleViewControlPayload(payload, length);
+    } else if (topicStr == VISUALIZER_TOPIC || topicStr.endsWith("/visualizer")) {
+      handleVisualizerPayload(payload, length);
     }
   });
 
@@ -205,7 +246,21 @@ void loop() {
   const bool shouldBeAwake = displayRemoteEnabled && !timedOut;
   updateDisplayPower(shouldBeAwake);
 
-  if (!timedOut && needsRedraw) {
+  uint32_t visualizerFrameIntervalMs = VISUALIZER_FRAME_MS;
+  if (visualizerPayloadRate > 0 && visualizerLastPayloadMs != 0 &&
+      (now - visualizerLastPayloadMs) <= VISUALIZER_STALE_MS) {
+    visualizerFrameIntervalMs = 1000UL / visualizerPayloadRate;
+    if (visualizerFrameIntervalMs < 16) visualizerFrameIntervalMs = 16;
+    if (visualizerFrameIntervalMs > 100) visualizerFrameIntervalMs = 100;
+  }
+
+  if (shouldBeAwake && activeView == VIEW_VISUALIZER &&
+      (now - visualizerLastFrameMs) >= visualizerFrameIntervalMs) {
+    visualizerLastFrameMs = now;
+    needsRedraw = true;
+  }
+
+  if (shouldBeAwake && needsRedraw) {
     refreshDisplay();
     needsRedraw = false;
   }
@@ -291,7 +346,12 @@ void ensureMqtt() {
     mqttClient.subscribe((base + "/play_end").c_str());
     mqttClient.subscribe((base + "/play_resume").c_str());
     mqttClient.subscribe((base + "/display/set").c_str());
+    mqttClient.subscribe((base + "/view/set").c_str());
+    mqttClient.subscribe("iotstack/shairport/view/set");
+    mqttClient.subscribe(VISUALIZER_TOPIC);
     publishDisplayState();
+    publishViewDiscovery();
+    publishViewState();
     publishMotionDiscovery();
     publishMotionState(motionPublished, true);
   } else {
@@ -482,6 +542,8 @@ void handlePlaybackEvent(bool started) {
     lastActivityMs = millis();
     Serial.println("Playback started");
   } else {
+    clearVisualizerLevels();
+    needsRedraw = true;
     Serial.println("Playback ended");
   }
 }
@@ -510,6 +572,45 @@ void handleDisplayControlPayload(const uint8_t *payload, size_t length) {
   }
 }
 
+void handleViewControlPayload(const uint8_t *payload, size_t length) {
+  String cmd((const char *)payload, length);
+  cmd.trim();
+  cmd.toUpperCase();
+
+  DisplayView newView = activeView;
+  if (cmd == "ON" || cmd == "1" || cmd == "TRUE" || cmd == "VISUALIZER" || cmd == "VIZ" || cmd == "EQ") {
+    newView = VIEW_VISUALIZER;
+  } else if (cmd == "OFF" || cmd == "0" || cmd == "FALSE" || cmd == "MEDIA" || cmd == "COVER" || cmd == "NOWPLAYING") {
+    newView = VIEW_MEDIA;
+  }
+
+  if (newView != activeView) {
+    activeView = newView;
+    lastActivityMs = millis();
+    needsRedraw = true;
+    Serial.printf("MQTT View: %s\n", activeView == VIEW_VISUALIZER ? "VISUALIZER" : "MEDIA");
+  }
+
+  publishViewState();
+}
+
+void handleVisualizerPayload(const uint8_t *payload, size_t length) {
+  if (!parseVisualizerPayload(payload, length)) {
+    Serial.println("Visualizer payload parse failed");
+    return;
+  }
+
+  visualizerLastPayloadMs = millis();
+  const bool audioPresent = visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR;
+  if (audioPresent) {
+    lastActivityMs = visualizerLastPayloadMs;
+    playbackActive = true;
+  }
+  if (activeView == VIEW_VISUALIZER) {
+    needsRedraw = true;
+  }
+}
+
 void publishDisplayState() {
   if (!mqttClient.connected()) {
     return;
@@ -520,7 +621,55 @@ void publishDisplayState() {
   Serial.printf("Published display state: %s\n", stateStr);
 }
 
+void publishViewDiscovery() {
+  if (!mqttClient.connected()) return;
+
+  const String discoveryTopic = "homeassistant/switch/esp32c3_visualizer_view/config";
+  const String commandTopic = String(MQTT_TOPIC_BASE) + "/view/set";
+  const String stateTopic = String(MQTT_TOPIC_BASE) + "/view/state";
+
+  String payload = "{";
+  payload += "\"name\":\"Visualizer View\",";
+  payload += "\"unique_id\":\"esp32c3_visualizer_view\",";
+  payload += "\"command_topic\":\"" + commandTopic + "\",";
+  payload += "\"state_topic\":\"" + stateTopic + "\",";
+  payload += "\"payload_on\":\"VISUALIZER\",";
+  payload += "\"payload_off\":\"MEDIA\",";
+  payload += "\"state_on\":\"VISUALIZER\",";
+  payload += "\"state_off\":\"MEDIA\",";
+  payload += "\"icon\":\"mdi:chart-bar\",";
+  payload += "\"device\":{";
+  payload += "\"identifiers\":[\"esp32c3_cover\"],";
+  payload += "\"name\":\"ESP32-C3 Mediadisplay\",";
+  payload += "\"manufacturer\":\"Espressif\",";
+  payload += "\"model\":\"ESP32-C3 Super Mini\"";
+  payload += "}";
+  payload += "}";
+
+  mqttClient.publish(discoveryTopic.c_str(), payload.c_str(), true);
+  Serial.println("Visualizer view HA discovery published");
+}
+
+void publishViewState() {
+  if (!mqttClient.connected()) {
+    return;
+  }
+  const String stateTopic = String(MQTT_TOPIC_BASE) + "/view/state";
+  const char *stateStr = activeView == VIEW_VISUALIZER ? "VISUALIZER" : "MEDIA";
+  mqttClient.publish(stateTopic.c_str(), stateStr, true);
+  Serial.printf("Published view state: %s\n", stateStr);
+}
+
 void refreshDisplay() {
+  if (activeView == VIEW_VISUALIZER) {
+    drawVisualizerView(millis());
+    return;
+  }
+
+  drawMediaView();
+}
+
+void drawMediaView() {
   u8g2.clearBuffer();
 
   const int coverY = (64 - 48) / 2;
@@ -572,6 +721,82 @@ void refreshDisplay() {
   }
 
   u8g2.sendBuffer();
+}
+
+void drawVisualizerView(uint32_t now) {
+  const bool audioLive = playbackActive && visualizerLastPayloadMs != 0 &&
+                         (now - visualizerLastPayloadMs) <= VISUALIZER_STALE_MS &&
+                         (visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR);
+
+  u8g2.clearBuffer();
+  drawVisualizerBars(audioLive);
+  u8g2.sendBuffer();
+}
+
+void drawVisualizerBars(bool audioLive) {
+  constexpr uint8_t barWidth = 6;
+  constexpr uint8_t barPitch = 8;
+  constexpr uint8_t baseY = 63;
+  constexpr uint8_t maxBarHeight = 58;
+  const float bassBoost[VISUALIZER_BIN_COUNT] = {
+    1.45f, 1.35f, 1.24f, 1.14f,
+    1.05f, 0.99f, 0.94f, 0.90f,
+    0.86f, 0.83f, 0.80f, 0.78f,
+    0.76f, 0.74f, 0.72f, 0.70f
+  };
+
+  for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
+    float target = 0.0f;
+    if (audioLive) {
+      int raw = visualizerTargetBins[i] - VISUALIZER_NOISE_FLOOR;
+      if (raw < 0) raw = 0;
+
+      // Soft-knee compression keeps loud bins responsive without letting one side pin full height.
+      const float normalized = raw / static_cast<float>(VISUALIZER_MAX_VALUE - VISUALIZER_NOISE_FLOOR);
+      target = sqrtf(normalized) * VISUALIZER_MAX_VALUE * bassBoost[i];
+
+      if (visualizerRms < 8) {
+        target *= 0.45f + visualizerRms * 0.07f;
+      }
+      if (target > VISUALIZER_MAX_VALUE) {
+        target = VISUALIZER_MAX_VALUE;
+      }
+    }
+
+    const float current = visualizerDrawBins[i];
+    const float response = target > current ? 0.72f : 0.30f;
+    visualizerDrawBins[i] = current + (target - current) * response;
+
+    const uint8_t value = constrain(static_cast<int>(visualizerDrawBins[i] + 0.5f), 0, VISUALIZER_MAX_VALUE);
+    const uint8_t height = map(value, 0, VISUALIZER_MAX_VALUE, 0, maxBarHeight);
+    if (height == 0) {
+      continue;
+    }
+
+    const uint8_t x = i * barPitch + 1;
+    const uint8_t top = baseY - height + 1;
+    u8g2.drawBox(x, top, barWidth, height);
+
+    u8g2.setDrawColor(0);
+    for (int16_t y = baseY - 3; y > top; y -= 5) {
+      u8g2.drawHLine(x, y, barWidth);
+    }
+    if (height > 2) {
+      u8g2.drawPixel(x, top);
+      u8g2.drawPixel(x + barWidth - 1, top);
+    }
+    u8g2.setDrawColor(1);
+  }
+}
+
+void clearVisualizerLevels() {
+  for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
+    visualizerTargetBins[i] = 0;
+    visualizerDrawBins[i] = 0.0f;
+  }
+  visualizerRms = 0;
+  visualizerPeak = 0;
+  visualizerLastPayloadMs = 0;
 }
 
 void updateDisplayPower(bool wake) {
@@ -637,4 +862,139 @@ void splitTextIntoLines(const String &text, int maxWidth, String &line1, String 
     line2 = "";
   }
   line1 = truncateTextToWidth(line1, maxWidth);
+}
+
+bool parseVisualizerPayload(const uint8_t *payload, size_t length) {
+  if (length < 8) {
+    return false;
+  }
+
+  String json((const char *)payload, length);
+  uint8_t parsedBins[VISUALIZER_BIN_COUNT] = {0};
+  const int binsKey = json.indexOf("\"bins\"");
+  if (binsKey < 0) {
+    return false;
+  }
+  const int openBracket = json.indexOf('[', binsKey);
+  if (openBracket < 0) {
+    return false;
+  }
+
+  int pos = openBracket + 1;
+  uint8_t parsedCount = 0;
+  const int jsonLength = json.length();
+  while (parsedCount < VISUALIZER_BIN_COUNT && pos < jsonLength) {
+    while (pos < jsonLength) {
+      const char c = json.charAt(pos);
+      if ((c >= '0' && c <= '9') || c == '-') {
+        break;
+      }
+      if (c == ']') {
+        return false;
+      }
+      pos++;
+    }
+
+    bool negative = false;
+    if (pos < jsonLength && json.charAt(pos) == '-') {
+      negative = true;
+      pos++;
+    }
+
+    int number = 0;
+    bool hasDigit = false;
+    while (pos < jsonLength) {
+      const char c = json.charAt(pos);
+      if (c < '0' || c > '9') {
+        break;
+      }
+      hasDigit = true;
+      number = number * 10 + (c - '0');
+      pos++;
+    }
+    if (!hasDigit) {
+      return false;
+    }
+
+    if (negative) {
+      number = -number;
+    }
+    parsedBins[parsedCount] = constrain(number, 0, VISUALIZER_MAX_VALUE);
+    parsedCount++;
+  }
+
+  if (parsedCount != VISUALIZER_BIN_COUNT) {
+    return false;
+  }
+
+  for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
+    visualizerTargetBins[i] = parsedBins[i];
+  }
+
+  int value = 0;
+  if (parseJsonIntField(json, "rms", value)) {
+    visualizerRms = constrain(value, 0, VISUALIZER_MAX_VALUE);
+  }
+
+  if (parseJsonIntField(json, "peak", value)) {
+    visualizerPeak = constrain(value, 0, VISUALIZER_MAX_VALUE);
+  } else {
+    uint8_t maxBin = 0;
+    for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
+      if (visualizerTargetBins[i] > maxBin) {
+        maxBin = visualizerTargetBins[i];
+      }
+    }
+    visualizerPeak = maxBin;
+  }
+
+  if (parseJsonIntField(json, "rate", value)) {
+    visualizerPayloadRate = constrain(value, 1, 60);
+  }
+
+  return true;
+}
+
+bool parseJsonIntField(const String &json, const char *field, int &value) {
+  const String key = String("\"") + field + "\"";
+  const int keyPos = json.indexOf(key);
+  if (keyPos < 0) {
+    return false;
+  }
+
+  const int colon = json.indexOf(':', keyPos + key.length());
+  if (colon < 0) {
+    return false;
+  }
+
+  int pos = colon + 1;
+  const int jsonLength = json.length();
+  while (pos < jsonLength && (json.charAt(pos) == ' ' || json.charAt(pos) == '\t' || json.charAt(pos) == '"')) {
+    pos++;
+  }
+
+  bool negative = false;
+  if (pos < jsonLength && json.charAt(pos) == '-') {
+    negative = true;
+    pos++;
+  }
+
+  int parsed = 0;
+  bool hasDigit = false;
+  while (pos < jsonLength) {
+    const char c = json.charAt(pos);
+    if (c < '0' || c > '9') {
+      break;
+    }
+    hasDigit = true;
+    parsed = parsed * 10 + (c - '0');
+    pos++;
+  }
+
+  if (!hasDigit) {
+    return false;
+  }
+
+  value = negative ? -parsed : parsed;
+  return true;
 }
