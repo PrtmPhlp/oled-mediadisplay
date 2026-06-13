@@ -5,6 +5,7 @@
 #include <PubSubClient.h>
 #include <U8g2lib.h>
 #include <Wire.h>
+#include <esp_wifi.h>
 #include <math.h>
 #include <stdarg.h>
 
@@ -96,6 +97,7 @@ static bool motionDiscoverySent = false;
 
 void ensureWifi();
 void ensureMqtt();
+void configureWifiRadio();
 void refreshDisplay();
 void updateDisplayPower(bool wake);
 void handleCoverMonoPayload(const uint8_t *payload, size_t length);
@@ -174,7 +176,7 @@ void setup() {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);  // Max TX
+  configureWifiRadio();
 
   // MQTT
   mqttClient.setServer(MQTT_HOST, MQTT_PORT);
@@ -304,7 +306,7 @@ void ensureWifi() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     WiFi.mode(WIFI_STA);
-    WiFi.setTxPower(WIFI_POWER_19_5dBm);
+    configureWifiRadio();
     wifiFailCount = 0;
     wifiConnecting = false;
   }
@@ -314,6 +316,12 @@ void ensureWifi() {
   wifiConnecting = true;
   wifiFailCount++;
   logLine("Wi-Fi connect started");
+}
+
+void configureWifiRadio() {
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);  // Max TX
+  esp_wifi_set_ps(WIFI_PS_NONE);
 }
 
 void ensureMqtt() {
