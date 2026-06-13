@@ -20,9 +20,11 @@ constexpr const char *VISUALIZER_TOPIC = "iotstack/shairport/visualizer";
 constexpr uint32_t DISPLAY_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5min
 constexpr uint32_t VISUALIZER_STALE_MS = 250;
 constexpr uint32_t VISUALIZER_SOURCE_STALE_MS = 400;
+constexpr uint32_t VISUALIZER_SUBSCRIBE_DRAIN_MS = 800;
 constexpr uint32_t VISUALIZER_RENDER_INTERVAL_MS = 33;
 constexpr uint32_t VISUALIZER_DIAG_INTERVAL_MS = 5000;
 constexpr uint32_t VISUALIZER_GAP_WARN_MS = 150;
+constexpr uint8_t VISUALIZER_SOURCE_RESYNC_DROPS = 50;
 constexpr uint8_t VISUALIZER_BIN_COUNT = 16;
 constexpr uint8_t VISUALIZER_MAX_VALUE = 63;
 constexpr uint8_t VISUALIZER_NOISE_FLOOR = 2;
@@ -99,7 +101,9 @@ static bool visualizerFrameDirty = false;
 static bool visualizerAnimating = false;
 static bool visualizerSubscribed = false;
 static bool pendingVisualizerLogAvailable = false;
+static uint8_t visualizerConsecutiveStaleSourceDrops = 0;
 static uint32_t visualizerLastRenderMs = 0;
+static uint32_t visualizerSubscribeDrainUntilMs = 0;
 static bool visualizerPayloadHasSeq = false;
 static int32_t visualizerPayloadSeq = -1;
 static bool visualizerPayloadHasTs = false;
@@ -430,6 +434,8 @@ void syncVisualizerSubscription() {
   const bool shouldSubscribe = activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping;
   if (shouldSubscribe && !visualizerSubscribed) {
     resetVisualizerLiveTiming();
+    clearVisualizerLevels(true);
+    visualizerSubscribeDrainUntilMs = millis() + VISUALIZER_SUBSCRIBE_DRAIN_MS;
     mqttClient.subscribe(VISUALIZER_TOPIC);
     visualizerSubscribed = true;
     logLine("Visualizer MQTT subscribed");
@@ -695,6 +701,27 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
   }
 
   const uint32_t now = millis();
+
+  if (visualizerSubscribeDrainUntilMs != 0) {
+    if (static_cast<int32_t>(now - visualizerSubscribeDrainUntilMs) < 0) {
+      clearVisualizerLevels(true);
+      return;
+    }
+
+    visualizerSubscribeDrainUntilMs = 0;
+    visualizerClockOffsetSet = false;
+    visualizerClockOffsetMs = 0;
+    visualizerConsecutiveStaleSourceDrops = 0;
+    visualizerLastArrivalMs = 0;
+    visualizerLastSeq = -1;
+    visualizerDiagPackets = 0;
+    visualizerDiagSeqDrops = 0;
+    visualizerDiagSlowFrames = 0;
+    visualizerDiagStaleSourceDrops = 0;
+    visualizerDiagMaxGapMs = 0;
+    visualizerLastDiagMs = 0;
+  }
+
   visualizerLastPayloadMs = now;
   recordVisualizerDiagnostics(now);
 
@@ -712,17 +739,30 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
     }
     if (sourceAgeMs > static_cast<int64_t>(VISUALIZER_SOURCE_STALE_MS)) {
       visualizerDiagStaleSourceDrops++;
-      clearVisualizerLevels(true);
-      needsRedraw = false;
-      if (sourceAgeMs > 1000 && (now - visualizerLastStaleDropLogMs) > 1000) {
-        visualizerLastStaleDropLogMs = now;
-        queueVisualizerLogf("Viz drop stale source: age=%ldms seq=%ld",
+      visualizerConsecutiveStaleSourceDrops++;
+
+      if (visualizerConsecutiveStaleSourceDrops >= VISUALIZER_SOURCE_RESYNC_DROPS) {
+        visualizerClockOffsetMs = observedOffsetMs;
+        visualizerClockOffsetSet = true;
+        visualizerConsecutiveStaleSourceDrops = 0;
+        queueVisualizerLogf("Viz source resync: age=%ldms seq=%ld",
                             static_cast<long>(sourceAgeMs),
                             static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1));
+      } else {
+        clearVisualizerLevels(true);
+        needsRedraw = false;
+        if (sourceAgeMs > 1000 && (now - visualizerLastStaleDropLogMs) > 1000) {
+          visualizerLastStaleDropLogMs = now;
+          queueVisualizerLogf("Viz drop stale source: age=%ldms seq=%ld",
+                              static_cast<long>(sourceAgeMs),
+                              static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1));
+        }
+        return;
       }
-      return;
     }
   }
+
+  visualizerConsecutiveStaleSourceDrops = 0;
 
   const bool audioPresent = visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR;
   if (audioPresent && !visualizerMutedUntilPlayback) {
@@ -1054,6 +1094,7 @@ void resetVisualizerLiveTiming() {
   visualizerPayloadSourceMs = 0;
   visualizerClockOffsetSet = false;
   visualizerClockOffsetMs = 0;
+  visualizerConsecutiveStaleSourceDrops = 0;
   visualizerLastStaleDropLogMs = 0;
   visualizerDiagPackets = 0;
   visualizerDiagSeqDrops = 0;
@@ -1063,6 +1104,7 @@ void resetVisualizerLiveTiming() {
   visualizerLastArrivalMs = 0;
   visualizerLastDiagMs = 0;
   visualizerLastSeq = -1;
+  visualizerSubscribeDrainUntilMs = 0;
   pendingVisualizerLogAvailable = false;
 }
 
