@@ -18,8 +18,7 @@ constexpr const char *VISUALIZER_TOPIC = "iotstack/shairport/visualizer";
 #endif
 
 constexpr uint32_t DISPLAY_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5min
-constexpr uint32_t VISUALIZER_STALE_MS = 2000;
-constexpr uint32_t VISUALIZER_FRAME_MS = 40;  // 25 FPS
+constexpr uint32_t VISUALIZER_STALE_MS = 250;
 constexpr uint8_t VISUALIZER_BIN_COUNT = 16;
 constexpr uint8_t VISUALIZER_MAX_VALUE = 63;
 constexpr uint8_t VISUALIZER_NOISE_FLOOR = 2;
@@ -80,12 +79,9 @@ static DisplayView activeView = VIEW_MEDIA;
 
 // Visualizer
 static uint8_t visualizerTargetBins[VISUALIZER_BIN_COUNT] = {0};
-static float visualizerDrawBins[VISUALIZER_BIN_COUNT] = {0};
 static uint8_t visualizerRms = 0;
 static uint8_t visualizerPeak = 0;
-static uint8_t visualizerPayloadRate = 25;
 static uint32_t visualizerLastPayloadMs = 0;
-static uint32_t visualizerLastFrameMs = 0;
 
 // MPU-6050 motion state
 static float baseAx = 0, baseAy = 0, baseAz = 0;
@@ -249,17 +245,9 @@ void loop() {
   const bool shouldBeAwake = displayRemoteEnabled && !timedOut;
   updateDisplayPower(shouldBeAwake);
 
-  uint32_t visualizerFrameIntervalMs = VISUALIZER_FRAME_MS;
-  if (visualizerPayloadRate > 0 && visualizerLastPayloadMs != 0 &&
-      (now - visualizerLastPayloadMs) <= VISUALIZER_STALE_MS) {
-    visualizerFrameIntervalMs = 1000UL / visualizerPayloadRate;
-    if (visualizerFrameIntervalMs < 16) visualizerFrameIntervalMs = 16;
-    if (visualizerFrameIntervalMs > 100) visualizerFrameIntervalMs = 100;
-  }
-
-  if (shouldBeAwake && activeView == VIEW_VISUALIZER &&
-      (now - visualizerLastFrameMs) >= visualizerFrameIntervalMs) {
-    visualizerLastFrameMs = now;
+  if (activeView == VIEW_VISUALIZER && visualizerLastPayloadMs != 0 &&
+      (now - visualizerLastPayloadMs) > VISUALIZER_STALE_MS) {
+    clearVisualizerLevels();
     needsRedraw = true;
   }
 
@@ -616,6 +604,8 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
   if (audioPresent && !visualizerMutedUntilPlayback) {
     lastActivityMs = visualizerLastPayloadMs;
     playbackActive = true;
+  } else {
+    clearVisualizerLevels();
   }
   if (activeView == VIEW_VISUALIZER) {
     needsRedraw = true;
@@ -775,11 +765,7 @@ void drawVisualizerBars(bool audioLive) {
       }
     }
 
-    const float current = visualizerDrawBins[i];
-    const float response = target > current ? 0.72f : 0.30f;
-    visualizerDrawBins[i] = current + (target - current) * response;
-
-    const uint8_t value = constrain(static_cast<int>(visualizerDrawBins[i] + 0.5f), 0, VISUALIZER_MAX_VALUE);
+    const uint8_t value = constrain(static_cast<int>(target + 0.5f), 0, VISUALIZER_MAX_VALUE);
     const uint8_t height = map(value, 0, VISUALIZER_MAX_VALUE, 0, maxBarHeight);
     if (height == 0) {
       continue;
@@ -804,7 +790,6 @@ void drawVisualizerBars(bool audioLive) {
 void clearVisualizerLevels() {
   for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
     visualizerTargetBins[i] = 0;
-    visualizerDrawBins[i] = 0.0f;
   }
   visualizerRms = 0;
   visualizerPeak = 0;
@@ -958,10 +943,6 @@ bool parseVisualizerPayload(const uint8_t *payload, size_t length) {
       }
     }
     visualizerPeak = maxBin;
-  }
-
-  if (parseJsonIntField(json, "rate", value)) {
-    visualizerPayloadRate = constrain(value, 1, 60);
   }
 
   return true;
