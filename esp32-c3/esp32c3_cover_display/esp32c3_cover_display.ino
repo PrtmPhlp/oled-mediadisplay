@@ -19,12 +19,14 @@ constexpr const char *VISUALIZER_TOPIC = "iotstack/shairport/visualizer";
 
 constexpr uint32_t DISPLAY_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5min
 constexpr uint32_t VISUALIZER_STALE_MS = 250;
+constexpr uint32_t VISUALIZER_SOURCE_STALE_MS = 400;
 constexpr uint32_t VISUALIZER_RENDER_INTERVAL_MS = 33;
 constexpr uint32_t VISUALIZER_DIAG_INTERVAL_MS = 5000;
 constexpr uint32_t VISUALIZER_GAP_WARN_MS = 150;
 constexpr uint8_t VISUALIZER_BIN_COUNT = 16;
 constexpr uint8_t VISUALIZER_MAX_VALUE = 63;
 constexpr uint8_t VISUALIZER_NOISE_FLOOR = 2;
+constexpr uint16_t VISUALIZER_JSON_BUFFER_SIZE = 512;
 constexpr int16_t VISUALIZER_VALUE_SCALE = 16;
 constexpr uint8_t VISUALIZER_ATTACK_NUM = 13;
 constexpr uint8_t VISUALIZER_RELEASE_NUM = 4;
@@ -85,6 +87,7 @@ enum DisplayView : uint8_t {
 static DisplayView activeView = VIEW_MEDIA;
 
 // Visualizer
+static char visualizerJsonBuffer[VISUALIZER_JSON_BUFFER_SIZE];
 static uint8_t visualizerTargetBins[VISUALIZER_BIN_COUNT] = {0};
 static int16_t visualizerDisplayBins[VISUALIZER_BIN_COUNT] = {0};
 static uint8_t visualizerRms = 0;
@@ -96,9 +99,15 @@ static bool visualizerAnimating = false;
 static uint32_t visualizerLastRenderMs = 0;
 static bool visualizerPayloadHasSeq = false;
 static int32_t visualizerPayloadSeq = -1;
+static bool visualizerPayloadHasTs = false;
+static int64_t visualizerPayloadSourceMs = 0;
+static bool visualizerClockOffsetSet = false;
+static int64_t visualizerClockOffsetMs = 0;
+static uint32_t visualizerLastStaleDropLogMs = 0;
 static uint32_t visualizerDiagPackets = 0;
 static uint32_t visualizerDiagSeqDrops = 0;
 static uint32_t visualizerDiagSlowFrames = 0;
+static uint32_t visualizerDiagStaleSourceDrops = 0;
 static uint32_t visualizerDiagMaxGapMs = 0;
 static uint32_t visualizerLastArrivalMs = 0;
 static uint32_t visualizerLastDiagMs = 0;
@@ -142,7 +151,10 @@ uint8_t visualizerTargetValue(uint8_t index, bool audioLive);
 void clearVisualizerLevels(bool blankDisplay = false);
 void blankVisualizerDisplay();
 bool parseVisualizerPayload(const uint8_t *payload, size_t length);
-bool parseJsonIntField(const String &json, const char *field, int &value);
+bool parseJsonIntField(const char *json, const char *field, int &value);
+bool parseJsonTimestampMillisField(const char *json, const char *field, int64_t &value);
+const char *findJsonField(const char *json, const char *field);
+bool topicEndsWith(const char *topic, const char *suffix);
 void recordVisualizerDiagnostics(uint32_t now);
 bool readAccel(int16_t &ax, int16_t &ay, int16_t &az);
 bool initMPU6050();
@@ -213,23 +225,21 @@ void setup() {
     logf("MQTT buffer size: %u bytes", MQTT_BUFFER_SIZE);
   }
   mqttClient.setCallback([](char *topic, uint8_t *payload, unsigned int length) {
-    const String topicStr(topic);
-
-    if (topicStr.endsWith("/cover_mono")) {
+    if (topicEndsWith(topic, "/cover_mono")) {
       handleCoverMonoPayload(payload, length);
-    } else if (topicStr.endsWith("/artist")) {
+    } else if (topicEndsWith(topic, "/artist")) {
       handleArtistPayload(payload, length);
-    } else if (topicStr.endsWith("/title")) {
+    } else if (topicEndsWith(topic, "/title")) {
       handleTitlePayload(payload, length);
-    } else if (topicStr.endsWith("/play_start") || topicStr.endsWith("/play_resume")) {
+    } else if (topicEndsWith(topic, "/play_start") || topicEndsWith(topic, "/play_resume")) {
       handlePlaybackEvent(true);
-    } else if (topicStr.endsWith("/play_end")) {
+    } else if (topicEndsWith(topic, "/play_end")) {
       handlePlaybackEvent(false);
-    } else if (topicStr.endsWith("/display/set")) {
+    } else if (topicEndsWith(topic, "/display/set")) {
       handleDisplayControlPayload(payload, length);
-    } else if (topicStr.endsWith("/view/set")) {
+    } else if (topicEndsWith(topic, "/view/set")) {
       handleViewControlPayload(payload, length);
-    } else if (topicStr == VISUALIZER_TOPIC || topicStr.endsWith("/visualizer")) {
+    } else if (strcmp(topic, VISUALIZER_TOPIC) == 0 || topicEndsWith(topic, "/visualizer")) {
       handleVisualizerPayload(payload, length);
     }
   });
@@ -642,6 +652,32 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
   const uint32_t now = millis();
   visualizerLastPayloadMs = now;
   recordVisualizerDiagnostics(now);
+
+  if (visualizerPayloadHasTs) {
+    if (!visualizerClockOffsetSet) {
+      visualizerClockOffsetMs = static_cast<int64_t>(now) - visualizerPayloadSourceMs;
+      visualizerClockOffsetSet = true;
+    }
+
+    int64_t sourceAgeMs = static_cast<int64_t>(now) - (visualizerPayloadSourceMs + visualizerClockOffsetMs);
+    if (sourceAgeMs < -1000) {
+      visualizerClockOffsetMs = static_cast<int64_t>(now) - visualizerPayloadSourceMs;
+      sourceAgeMs = 0;
+    }
+    if (sourceAgeMs > static_cast<int64_t>(VISUALIZER_SOURCE_STALE_MS)) {
+      visualizerDiagStaleSourceDrops++;
+      clearVisualizerLevels(true);
+      needsRedraw = false;
+      if (sourceAgeMs > 1000 && (now - visualizerLastStaleDropLogMs) > 1000) {
+        visualizerLastStaleDropLogMs = now;
+        logf("Viz drop stale source: age=%ldms seq=%ld",
+             static_cast<long>(sourceAgeMs),
+             static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1));
+      }
+      return;
+    }
+  }
+
   const bool audioPresent = visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR;
   if (audioPresent && !visualizerMutedUntilPlayback) {
     lastActivityMs = visualizerLastPayloadMs;
@@ -700,10 +736,11 @@ void recordVisualizerDiagnostics(uint32_t now) {
     visualizerLastDiagMs = now;
   } else if ((now - visualizerLastDiagMs) >= VISUALIZER_DIAG_INTERVAL_MS) {
     const uint32_t age = visualizerLastPayloadMs == 0 ? 0 : now - visualizerLastPayloadMs;
-    logf("Viz diag: pkts=%lu seq=%ld drops=%lu slow=%lu maxgap=%lums age=%lums rssi=%d",
+    logf("Viz diag: pkts=%lu seq=%ld drops=%lu stale=%lu slow=%lu maxgap=%lums age=%lums rssi=%d",
          static_cast<unsigned long>(visualizerDiagPackets),
          static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1),
          static_cast<unsigned long>(visualizerDiagSeqDrops),
+         static_cast<unsigned long>(visualizerDiagStaleSourceDrops),
          static_cast<unsigned long>(visualizerDiagSlowFrames),
          static_cast<unsigned long>(visualizerDiagMaxGapMs),
          static_cast<unsigned long>(age),
@@ -711,6 +748,7 @@ void recordVisualizerDiagnostics(uint32_t now) {
     visualizerDiagPackets = 0;
     visualizerDiagSeqDrops = 0;
     visualizerDiagSlowFrames = 0;
+    visualizerDiagStaleSourceDrops = 0;
     visualizerDiagMaxGapMs = 0;
     visualizerLastDiagMs = now;
   }
@@ -1043,29 +1081,33 @@ void splitTextIntoLines(const String &text, int maxWidth, String &line1, String 
 }
 
 bool parseVisualizerPayload(const uint8_t *payload, size_t length) {
-  if (length < 8) {
+  if (length < 8 || length >= VISUALIZER_JSON_BUFFER_SIZE) {
     return false;
   }
 
-  String json((const char *)payload, length);
+  memcpy(visualizerJsonBuffer, payload, length);
+  visualizerJsonBuffer[length] = '\0';
+  const char *json = visualizerJsonBuffer;
+
   visualizerPayloadHasSeq = false;
   visualizerPayloadSeq = -1;
+  visualizerPayloadHasTs = false;
+  visualizerPayloadSourceMs = 0;
   uint8_t parsedBins[VISUALIZER_BIN_COUNT] = {0};
-  const int binsKey = json.indexOf("\"bins\"");
-  if (binsKey < 0) {
+  const char *binsKey = strstr(json, "\"bins\"");
+  if (binsKey == nullptr) {
     return false;
   }
-  const int openBracket = json.indexOf('[', binsKey);
-  if (openBracket < 0) {
+  const char *pos = strchr(binsKey, '[');
+  if (pos == nullptr) {
     return false;
   }
+  pos++;
 
-  int pos = openBracket + 1;
   uint8_t parsedCount = 0;
-  const int jsonLength = json.length();
-  while (parsedCount < VISUALIZER_BIN_COUNT && pos < jsonLength) {
-    while (pos < jsonLength) {
-      const char c = json.charAt(pos);
+  while (parsedCount < VISUALIZER_BIN_COUNT && *pos != '\0') {
+    while (*pos != '\0') {
+      const char c = *pos;
       if ((c >= '0' && c <= '9') || c == '-') {
         break;
       }
@@ -1075,30 +1117,12 @@ bool parseVisualizerPayload(const uint8_t *payload, size_t length) {
       pos++;
     }
 
-    bool negative = false;
-    if (pos < jsonLength && json.charAt(pos) == '-') {
-      negative = true;
-      pos++;
-    }
-
-    int number = 0;
-    bool hasDigit = false;
-    while (pos < jsonLength) {
-      const char c = json.charAt(pos);
-      if (c < '0' || c > '9') {
-        break;
-      }
-      hasDigit = true;
-      number = number * 10 + (c - '0');
-      pos++;
-    }
-    if (!hasDigit) {
+    char *end = nullptr;
+    const long number = strtol(pos, &end, 10);
+    if (end == pos) {
       return false;
     }
-
-    if (negative) {
-      number = -number;
-    }
+    pos = end;
     parsedBins[parsedCount] = constrain(number, 0, VISUALIZER_MAX_VALUE);
     parsedCount++;
   }
@@ -1133,42 +1157,79 @@ bool parseVisualizerPayload(const uint8_t *payload, size_t length) {
     visualizerPayloadHasSeq = true;
   }
 
+  int64_t timestampMs = 0;
+  if (parseJsonTimestampMillisField(json, "ts", timestampMs)) {
+    visualizerPayloadSourceMs = timestampMs;
+    visualizerPayloadHasTs = true;
+  }
+
   return true;
 }
 
-bool parseJsonIntField(const String &json, const char *field, int &value) {
-  const String key = String("\"") + field + "\"";
-  const int keyPos = json.indexOf(key);
-  if (keyPos < 0) {
+const char *findJsonField(const char *json, const char *field) {
+  char key[24];
+  snprintf(key, sizeof(key), "\"%s\"", field);
+  return strstr(json, key);
+}
+
+bool topicEndsWith(const char *topic, const char *suffix) {
+  const size_t topicLength = strlen(topic);
+  const size_t suffixLength = strlen(suffix);
+  if (suffixLength > topicLength) {
+    return false;
+  }
+  return strcmp(topic + topicLength - suffixLength, suffix) == 0;
+}
+
+bool parseJsonIntField(const char *json, const char *field, int &value) {
+  const char *keyPos = findJsonField(json, field);
+  if (keyPos == nullptr) {
     return false;
   }
 
-  const int colon = json.indexOf(':', keyPos + key.length());
-  if (colon < 0) {
+  const char *pos = strchr(keyPos, ':');
+  if (pos == nullptr) {
+    return false;
+  }
+  pos++;
+  while (*pos == ' ' || *pos == '\t' || *pos == '"') {
+    pos++;
+  }
+
+  char *end = nullptr;
+  const long parsed = strtol(pos, &end, 10);
+  if (end == pos) {
     return false;
   }
 
-  int pos = colon + 1;
-  const int jsonLength = json.length();
-  while (pos < jsonLength && (json.charAt(pos) == ' ' || json.charAt(pos) == '\t' || json.charAt(pos) == '"')) {
+  value = static_cast<int>(parsed);
+  return true;
+}
+
+bool parseJsonTimestampMillisField(const char *json, const char *field, int64_t &value) {
+  const char *keyPos = findJsonField(json, field);
+  if (keyPos == nullptr) {
+    return false;
+  }
+
+  const char *pos = strchr(keyPos, ':');
+  if (pos == nullptr) {
+    return false;
+  }
+  pos++;
+  while (*pos == ' ' || *pos == '\t' || *pos == '"') {
     pos++;
   }
 
-  bool negative = false;
-  if (pos < jsonLength && json.charAt(pos) == '-') {
-    negative = true;
-    pos++;
-  }
-
-  int parsed = 0;
+  int64_t seconds = 0;
   bool hasDigit = false;
-  while (pos < jsonLength) {
-    const char c = json.charAt(pos);
+  while (*pos != '\0') {
+    const char c = *pos;
     if (c < '0' || c > '9') {
       break;
     }
     hasDigit = true;
-    parsed = parsed * 10 + (c - '0');
+    seconds = seconds * 10 + (c - '0');
     pos++;
   }
 
@@ -1176,6 +1237,25 @@ bool parseJsonIntField(const String &json, const char *field, int &value) {
     return false;
   }
 
-  value = negative ? -parsed : parsed;
+  int16_t millisPart = 0;
+  int8_t digits = 0;
+  if (*pos == '.') {
+    pos++;
+    while (*pos != '\0' && digits < 3) {
+      const char c = *pos;
+      if (c < '0' || c > '9') {
+        break;
+      }
+      millisPart = millisPart * 10 + (c - '0');
+      digits++;
+      pos++;
+    }
+    while (digits < 3) {
+      millisPart *= 10;
+      digits++;
+    }
+  }
+
+  value = seconds * 1000 + millisPart;
   return true;
 }
