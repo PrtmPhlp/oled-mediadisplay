@@ -19,6 +19,8 @@ constexpr const char *VISUALIZER_TOPIC = "iotstack/shairport/visualizer";
 
 constexpr uint32_t DISPLAY_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5min
 constexpr uint32_t VISUALIZER_STALE_MS = 250;
+constexpr uint32_t VISUALIZER_DIAG_INTERVAL_MS = 5000;
+constexpr uint32_t VISUALIZER_GAP_WARN_MS = 150;
 constexpr uint8_t VISUALIZER_BIN_COUNT = 16;
 constexpr uint8_t VISUALIZER_MAX_VALUE = 63;
 constexpr uint8_t VISUALIZER_NOISE_FLOOR = 2;
@@ -83,6 +85,15 @@ static uint8_t visualizerRms = 0;
 static uint8_t visualizerPeak = 0;
 static uint32_t visualizerLastPayloadMs = 0;
 static bool visualizerFrameVisible = false;
+static bool visualizerPayloadHasSeq = false;
+static int32_t visualizerPayloadSeq = -1;
+static uint32_t visualizerDiagPackets = 0;
+static uint32_t visualizerDiagSeqDrops = 0;
+static uint32_t visualizerDiagSlowFrames = 0;
+static uint32_t visualizerDiagMaxGapMs = 0;
+static uint32_t visualizerLastArrivalMs = 0;
+static uint32_t visualizerLastDiagMs = 0;
+static int32_t visualizerLastSeq = -1;
 
 // MPU-6050 motion state
 static float baseAx = 0, baseAy = 0, baseAz = 0;
@@ -119,6 +130,7 @@ void clearVisualizerLevels(bool blankDisplay = false);
 void blankVisualizerDisplay();
 bool parseVisualizerPayload(const uint8_t *payload, size_t length);
 bool parseJsonIntField(const String &json, const char *field, int &value);
+void recordVisualizerDiagnostics(uint32_t now);
 bool readAccel(int16_t &ax, int16_t &ay, int16_t &az);
 bool initMPU6050();
 void calibrateBaseline();
@@ -604,6 +616,7 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
 
   const uint32_t now = millis();
   visualizerLastPayloadMs = now;
+  recordVisualizerDiagnostics(now);
   const bool audioPresent = visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR;
   if (audioPresent && !visualizerMutedUntilPlayback) {
     lastActivityMs = visualizerLastPayloadMs;
@@ -617,6 +630,63 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
   }
   if (activeView == VIEW_VISUALIZER && !audioPresent) {
     needsRedraw = false;
+  }
+}
+
+void recordVisualizerDiagnostics(uint32_t now) {
+  visualizerDiagPackets++;
+
+  if (visualizerLastArrivalMs != 0) {
+    const uint32_t gap = now - visualizerLastArrivalMs;
+    if (gap > visualizerDiagMaxGapMs) {
+      visualizerDiagMaxGapMs = gap;
+    }
+    if (gap > VISUALIZER_GAP_WARN_MS) {
+      visualizerDiagSlowFrames++;
+      logf("Viz gap: %lums seq=%ld rssi=%d",
+           static_cast<unsigned long>(gap),
+           static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1),
+           WiFi.RSSI());
+    }
+  }
+  visualizerLastArrivalMs = now;
+
+  if (visualizerPayloadHasSeq) {
+    if (visualizerLastSeq >= 0) {
+      const int32_t diff = visualizerPayloadSeq - visualizerLastSeq;
+      if (diff > 1) {
+        const uint32_t lost = static_cast<uint32_t>(diff - 1);
+        visualizerDiagSeqDrops += lost;
+        logf("Viz seq jump: last=%ld now=%ld lost=%lu",
+             static_cast<long>(visualizerLastSeq),
+             static_cast<long>(visualizerPayloadSeq),
+             static_cast<unsigned long>(lost));
+      } else if (diff <= 0) {
+        logf("Viz seq reset: last=%ld now=%ld",
+             static_cast<long>(visualizerLastSeq),
+             static_cast<long>(visualizerPayloadSeq));
+      }
+    }
+    visualizerLastSeq = visualizerPayloadSeq;
+  }
+
+  if (visualizerLastDiagMs == 0) {
+    visualizerLastDiagMs = now;
+  } else if ((now - visualizerLastDiagMs) >= VISUALIZER_DIAG_INTERVAL_MS) {
+    const uint32_t age = visualizerLastPayloadMs == 0 ? 0 : now - visualizerLastPayloadMs;
+    logf("Viz diag: pkts=%lu seq=%ld drops=%lu slow=%lu maxgap=%lums age=%lums rssi=%d",
+         static_cast<unsigned long>(visualizerDiagPackets),
+         static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1),
+         static_cast<unsigned long>(visualizerDiagSeqDrops),
+         static_cast<unsigned long>(visualizerDiagSlowFrames),
+         static_cast<unsigned long>(visualizerDiagMaxGapMs),
+         static_cast<unsigned long>(age),
+         WiFi.RSSI());
+    visualizerDiagPackets = 0;
+    visualizerDiagSeqDrops = 0;
+    visualizerDiagSlowFrames = 0;
+    visualizerDiagMaxGapMs = 0;
+    visualizerLastDiagMs = now;
   }
 }
 
@@ -893,6 +963,8 @@ bool parseVisualizerPayload(const uint8_t *payload, size_t length) {
   }
 
   String json((const char *)payload, length);
+  visualizerPayloadHasSeq = false;
+  visualizerPayloadSeq = -1;
   uint8_t parsedBins[VISUALIZER_BIN_COUNT] = {0};
   const int binsKey = json.indexOf("\"bins\"");
   if (binsKey < 0) {
@@ -969,6 +1041,11 @@ bool parseVisualizerPayload(const uint8_t *payload, size_t length) {
       }
     }
     visualizerPeak = maxBin;
+  }
+
+  if (parseJsonIntField(json, "seq", value)) {
+    visualizerPayloadSeq = value;
+    visualizerPayloadHasSeq = true;
   }
 
   return true;

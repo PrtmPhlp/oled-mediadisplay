@@ -64,7 +64,46 @@ The firmware publishes Home Assistant MQTT discovery for a `Visualizer View` swi
 
 ---
 
-### 3. MQTT Cover Translator (`esp32-c3/mqtt_cover_translator.py`)
+### 3. Shairport Audio Visualizer (`shairport-visualizer`)
+
+Publishes 16 absolute audio bands from the Shairport ALSA FIFO to MQTT. The visualizer uses a silence gate and publishes a zero frame when the FIFO closes, so the ESP can blank the OLED immediately instead of animating stale values.
+
+**Install on the Raspberry Pi:**
+```bash
+sudo install -m 755 shairport-visualizer /usr/local/bin/shairport-visualizer
+sudo systemctl restart shairport-visualizer
+```
+
+**Output topic:**
+| Topic | Payload |
+|-------|---------|
+| `iotstack/shairport/visualizer` | JSON with `bins[16]`, `rms`, `peak`, `rate`, `seq`, `ts` |
+
+The `seq` and `ts` fields are diagnostic fields for spotting dropped or delayed MQTT frames.
+
+**Live latency test:**
+```bash
+python3 tools/visualizer_test_publisher.py \
+  --host <MQTT_BROKER_IP> \
+  --username <MQTT_USER> \
+  --password <MQTT_PASS> \
+  --switch-view \
+  --mode pulse
+```
+
+The ESP debug log reports visualizer health every 5 seconds:
+
+| Log | Meaning |
+|-----|---------|
+| `Viz diag: pkts=... drops=0 slow=0 maxgap=... rssi=...` | Frames are arriving regularly |
+| `Viz gap: ...ms` | The ESP did not receive a visualizer frame for longer than 150ms |
+| `Viz seq jump: ... lost=...` | MQTT frames were skipped before reaching the ESP |
+
+In `pulse` mode the OLED should flash immediately for two frames and then go black again. If this test visibly trails for seconds, the delay is on the ESP/WiFi/MQTT/display side, not in the Shairport audio analyzer.
+
+---
+
+### 4. MQTT Cover Translator (`esp32-c3/mqtt_cover_translator.py`)
 
 Converts Shairport cover images to 48x48 monochrome bitmaps for the ESP32 display and repeats all incoming traffic with retain=True flag.
 
