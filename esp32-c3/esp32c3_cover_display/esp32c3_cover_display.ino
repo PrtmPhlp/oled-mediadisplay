@@ -88,6 +88,7 @@ static DisplayView activeView = VIEW_MEDIA;
 
 // Visualizer
 static char visualizerJsonBuffer[VISUALIZER_JSON_BUFFER_SIZE];
+static char pendingVisualizerLog[LOG_BUFFER_SIZE];
 static uint8_t visualizerTargetBins[VISUALIZER_BIN_COUNT] = {0};
 static int16_t visualizerDisplayBins[VISUALIZER_BIN_COUNT] = {0};
 static uint8_t visualizerRms = 0;
@@ -96,6 +97,8 @@ static uint32_t visualizerLastPayloadMs = 0;
 static bool visualizerFrameVisible = false;
 static bool visualizerFrameDirty = false;
 static bool visualizerAnimating = false;
+static bool visualizerSubscribed = false;
+static bool pendingVisualizerLogAvailable = false;
 static uint32_t visualizerLastRenderMs = 0;
 static bool visualizerPayloadHasSeq = false;
 static int32_t visualizerPayloadSeq = -1;
@@ -128,6 +131,7 @@ void ensureMqtt();
 void configureWifiRadio();
 void refreshDisplay();
 void updateDisplayPower(bool wake);
+void flushPendingVisualizerLog();
 void handleCoverMonoPayload(const uint8_t *payload, size_t length);
 void handleArtistPayload(const uint8_t *payload, size_t length);
 void handleTitlePayload(const uint8_t *payload, size_t length);
@@ -150,12 +154,15 @@ void drawVisualizerPill(uint8_t x, uint8_t top, uint8_t width, uint8_t height);
 uint8_t visualizerTargetValue(uint8_t index, bool audioLive);
 void clearVisualizerLevels(bool blankDisplay = false);
 void blankVisualizerDisplay();
+void resetVisualizerLiveTiming();
+void syncVisualizerSubscription();
 bool parseVisualizerPayload(const uint8_t *payload, size_t length);
 bool parseJsonIntField(const char *json, const char *field, int &value);
 bool parseJsonTimestampMillisField(const char *json, const char *field, int64_t &value);
 const char *findJsonField(const char *json, const char *field);
 bool topicEndsWith(const char *topic, const char *suffix);
 void recordVisualizerDiagnostics(uint32_t now);
+void queueVisualizerLogf(const char *format, ...);
 bool readAccel(int16_t &ax, int16_t &ay, int16_t &az);
 bool initMPU6050();
 void calibrateBaseline();
@@ -270,6 +277,7 @@ void loop() {
   ensureWifi();
   ensureMqtt();
   mqttClient.loop();
+  flushPendingVisualizerLog();
   otaServer.handleClient();
   ElegantOTA.loop();
 
@@ -282,6 +290,7 @@ void loop() {
 
   const bool shouldBeAwake = displayRemoteEnabled && !timedOut;
   updateDisplayPower(shouldBeAwake);
+  syncVisualizerSubscription();
 
   if (activeView == VIEW_VISUALIZER && visualizerFrameVisible && visualizerLastPayloadMs != 0 &&
       (now - visualizerLastPayloadMs) > VISUALIZER_STALE_MS) {
@@ -359,6 +368,15 @@ void configureWifiRadio() {
   esp_wifi_set_ps(WIFI_PS_NONE);
 }
 
+void flushPendingVisualizerLog() {
+  if (!pendingVisualizerLogAvailable || !mqttClient.connected()) {
+    return;
+  }
+
+  pendingVisualizerLogAvailable = false;
+  logLine(pendingVisualizerLog);
+}
+
 void ensureMqtt() {
   if (mqttClient.connected()) {
     return;
@@ -391,7 +409,8 @@ void ensureMqtt() {
     mqttClient.subscribe((base + "/display/set").c_str());
     mqttClient.subscribe((base + "/view/set").c_str());
     mqttClient.subscribe("iotstack/shairport/view/set");
-    mqttClient.subscribe(VISUALIZER_TOPIC);
+    visualizerSubscribed = false;
+    syncVisualizerSubscription();
     publishDisplayState();
     publishViewDiscovery();
     publishViewState();
@@ -399,6 +418,26 @@ void ensureMqtt() {
     publishMotionState(motionPublished, true);
   } else {
     logf("MQTT connect failed, rc=%d (retry in 5s)", mqttClient.state());
+  }
+}
+
+void syncVisualizerSubscription() {
+  if (!mqttClient.connected()) {
+    visualizerSubscribed = false;
+    return;
+  }
+
+  const bool shouldSubscribe = activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping;
+  if (shouldSubscribe && !visualizerSubscribed) {
+    resetVisualizerLiveTiming();
+    mqttClient.subscribe(VISUALIZER_TOPIC);
+    visualizerSubscribed = true;
+    logLine("Visualizer MQTT subscribed");
+  } else if (!shouldSubscribe && visualizerSubscribed) {
+    mqttClient.unsubscribe(VISUALIZER_TOPIC);
+    visualizerSubscribed = false;
+    clearVisualizerLevels(activeView == VIEW_VISUALIZER);
+    logLine("Visualizer MQTT unsubscribed");
   }
 }
 
@@ -618,6 +657,7 @@ void handleDisplayControlPayload(const uint8_t *payload, size_t length) {
     }
 
     publishDisplayState();
+    syncVisualizerSubscription();
   }
 }
 
@@ -638,12 +678,17 @@ void handleViewControlPayload(const uint8_t *payload, size_t length) {
     lastActivityMs = millis();
     needsRedraw = true;
     Serial.printf("MQTT View: %s\n", activeView == VIEW_VISUALIZER ? "VISUALIZER" : "MEDIA");
+    syncVisualizerSubscription();
   }
 
   publishViewState();
 }
 
 void handleVisualizerPayload(const uint8_t *payload, size_t length) {
+  if (activeView != VIEW_VISUALIZER || !displayRemoteEnabled || displaySleeping) {
+    return;
+  }
+
   if (!parseVisualizerPayload(payload, length)) {
     Serial.println("Visualizer payload parse failed");
     return;
@@ -654,12 +699,13 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
   recordVisualizerDiagnostics(now);
 
   if (visualizerPayloadHasTs) {
-    if (!visualizerClockOffsetSet) {
-      visualizerClockOffsetMs = static_cast<int64_t>(now) - visualizerPayloadSourceMs;
+    const int64_t observedOffsetMs = static_cast<int64_t>(now) - visualizerPayloadSourceMs;
+    if (!visualizerClockOffsetSet || observedOffsetMs < visualizerClockOffsetMs) {
+      visualizerClockOffsetMs = observedOffsetMs;
       visualizerClockOffsetSet = true;
     }
 
-    int64_t sourceAgeMs = static_cast<int64_t>(now) - (visualizerPayloadSourceMs + visualizerClockOffsetMs);
+    int64_t sourceAgeMs = observedOffsetMs - visualizerClockOffsetMs;
     if (sourceAgeMs < -1000) {
       visualizerClockOffsetMs = static_cast<int64_t>(now) - visualizerPayloadSourceMs;
       sourceAgeMs = 0;
@@ -670,9 +716,9 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
       needsRedraw = false;
       if (sourceAgeMs > 1000 && (now - visualizerLastStaleDropLogMs) > 1000) {
         visualizerLastStaleDropLogMs = now;
-        logf("Viz drop stale source: age=%ldms seq=%ld",
-             static_cast<long>(sourceAgeMs),
-             static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1));
+        queueVisualizerLogf("Viz drop stale source: age=%ldms seq=%ld",
+                            static_cast<long>(sourceAgeMs),
+                            static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1));
       }
       return;
     }
@@ -705,10 +751,6 @@ void recordVisualizerDiagnostics(uint32_t now) {
     }
     if (gap > VISUALIZER_GAP_WARN_MS) {
       visualizerDiagSlowFrames++;
-      logf("Viz gap: %lums seq=%ld rssi=%d",
-           static_cast<unsigned long>(gap),
-           static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1),
-           WiFi.RSSI());
     }
   }
   visualizerLastArrivalMs = now;
@@ -719,14 +761,14 @@ void recordVisualizerDiagnostics(uint32_t now) {
       if (diff > 1) {
         const uint32_t lost = static_cast<uint32_t>(diff - 1);
         visualizerDiagSeqDrops += lost;
-        logf("Viz seq jump: last=%ld now=%ld lost=%lu",
-             static_cast<long>(visualizerLastSeq),
-             static_cast<long>(visualizerPayloadSeq),
-             static_cast<unsigned long>(lost));
+        queueVisualizerLogf("Viz seq jump: last=%ld now=%ld lost=%lu",
+                            static_cast<long>(visualizerLastSeq),
+                            static_cast<long>(visualizerPayloadSeq),
+                            static_cast<unsigned long>(lost));
       } else if (diff <= 0) {
-        logf("Viz seq reset: last=%ld now=%ld",
-             static_cast<long>(visualizerLastSeq),
-             static_cast<long>(visualizerPayloadSeq));
+        queueVisualizerLogf("Viz seq reset: last=%ld now=%ld",
+                            static_cast<long>(visualizerLastSeq),
+                            static_cast<long>(visualizerPayloadSeq));
       }
     }
     visualizerLastSeq = visualizerPayloadSeq;
@@ -736,15 +778,15 @@ void recordVisualizerDiagnostics(uint32_t now) {
     visualizerLastDiagMs = now;
   } else if ((now - visualizerLastDiagMs) >= VISUALIZER_DIAG_INTERVAL_MS) {
     const uint32_t age = visualizerLastPayloadMs == 0 ? 0 : now - visualizerLastPayloadMs;
-    logf("Viz diag: pkts=%lu seq=%ld drops=%lu stale=%lu slow=%lu maxgap=%lums age=%lums rssi=%d",
-         static_cast<unsigned long>(visualizerDiagPackets),
-         static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1),
-         static_cast<unsigned long>(visualizerDiagSeqDrops),
-         static_cast<unsigned long>(visualizerDiagStaleSourceDrops),
-         static_cast<unsigned long>(visualizerDiagSlowFrames),
-         static_cast<unsigned long>(visualizerDiagMaxGapMs),
-         static_cast<unsigned long>(age),
-         WiFi.RSSI());
+    queueVisualizerLogf("Viz diag: pkts=%lu seq=%ld drops=%lu stale=%lu slow=%lu maxgap=%lums age=%lums rssi=%d",
+                        static_cast<unsigned long>(visualizerDiagPackets),
+                        static_cast<long>(visualizerPayloadHasSeq ? visualizerPayloadSeq : -1),
+                        static_cast<unsigned long>(visualizerDiagSeqDrops),
+                        static_cast<unsigned long>(visualizerDiagStaleSourceDrops),
+                        static_cast<unsigned long>(visualizerDiagSlowFrames),
+                        static_cast<unsigned long>(visualizerDiagMaxGapMs),
+                        static_cast<unsigned long>(age),
+                        WiFi.RSSI());
     visualizerDiagPackets = 0;
     visualizerDiagSeqDrops = 0;
     visualizerDiagSlowFrames = 0;
@@ -1005,6 +1047,25 @@ void clearVisualizerLevels(bool blankDisplay) {
   }
 }
 
+void resetVisualizerLiveTiming() {
+  visualizerPayloadHasSeq = false;
+  visualizerPayloadSeq = -1;
+  visualizerPayloadHasTs = false;
+  visualizerPayloadSourceMs = 0;
+  visualizerClockOffsetSet = false;
+  visualizerClockOffsetMs = 0;
+  visualizerLastStaleDropLogMs = 0;
+  visualizerDiagPackets = 0;
+  visualizerDiagSeqDrops = 0;
+  visualizerDiagSlowFrames = 0;
+  visualizerDiagStaleSourceDrops = 0;
+  visualizerDiagMaxGapMs = 0;
+  visualizerLastArrivalMs = 0;
+  visualizerLastDiagMs = 0;
+  visualizerLastSeq = -1;
+  pendingVisualizerLogAvailable = false;
+}
+
 void blankVisualizerDisplay() {
   if (activeView == VIEW_VISUALIZER && !displaySleeping) {
     u8g2.clearBuffer();
@@ -1170,6 +1231,15 @@ const char *findJsonField(const char *json, const char *field) {
   char key[24];
   snprintf(key, sizeof(key), "\"%s\"", field);
   return strstr(json, key);
+}
+
+void queueVisualizerLogf(const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  vsnprintf(pendingVisualizerLog, sizeof(pendingVisualizerLog), format, args);
+  va_end(args);
+
+  pendingVisualizerLogAvailable = true;
 }
 
 bool topicEndsWith(const char *topic, const char *suffix) {
