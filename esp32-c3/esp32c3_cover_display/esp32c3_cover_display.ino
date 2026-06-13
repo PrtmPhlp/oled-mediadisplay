@@ -19,6 +19,7 @@ constexpr const char *VISUALIZER_TOPIC = "iotstack/shairport/visualizer";
 
 constexpr uint32_t DISPLAY_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5min
 constexpr uint32_t VISUALIZER_STALE_MS = 250;
+constexpr uint32_t VISUALIZER_RENDER_INTERVAL_MS = 50;
 constexpr uint32_t VISUALIZER_DIAG_INTERVAL_MS = 5000;
 constexpr uint32_t VISUALIZER_GAP_WARN_MS = 150;
 constexpr uint8_t VISUALIZER_BIN_COUNT = 16;
@@ -47,6 +48,7 @@ constexpr uint8_t MPU6050_ADDR = 0x68;
 constexpr float KNOCK_THRESHOLD_G = 0.26f;
 constexpr uint32_t KNOCK_COOLDOWN_MS = 1000;
 constexpr uint32_t MOTION_OFF_DELAY_MS = 10000;  // 5s after last knock -> OFF
+constexpr uint32_t MOTION_POLL_INTERVAL_MS = 20;
 constexpr uint16_t CALIBRATION_SAMPLES = 200;
 
 WiFiClient wifiClient;
@@ -85,6 +87,8 @@ static uint8_t visualizerRms = 0;
 static uint8_t visualizerPeak = 0;
 static uint32_t visualizerLastPayloadMs = 0;
 static bool visualizerFrameVisible = false;
+static bool visualizerFrameDirty = false;
+static uint32_t visualizerLastRenderMs = 0;
 static bool visualizerPayloadHasSeq = false;
 static int32_t visualizerPayloadSeq = -1;
 static uint32_t visualizerDiagPackets = 0;
@@ -102,6 +106,7 @@ static bool motionPublished = false;
 static bool motionPublishPending = false;
 static uint32_t motionLastKnockMs = 0;
 static uint32_t motionLastTriggerMs = 0;
+static uint32_t motionLastPollMs = 0;
 static bool motionDiscoverySent = false;
 
 void ensureWifi();
@@ -167,6 +172,7 @@ void setup() {
   delay(100);
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  Wire.setClock(400000);
 
   motionSensorAvailable = initMPU6050();
   if (motionSensorAvailable) {
@@ -266,12 +272,18 @@ void loop() {
     needsRedraw = false;
   }
 
+  if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping &&
+      visualizerFrameDirty && (now - visualizerLastRenderMs) >= VISUALIZER_RENDER_INTERVAL_MS) {
+    drawVisualizerView(now);
+    needsRedraw = false;
+  }
+
   if (shouldBeAwake && needsRedraw) {
     refreshDisplay();
     needsRedraw = false;
   }
 
-  delay(10);
+  delay(1);
 }
 
 void ensureWifi() {
@@ -478,6 +490,12 @@ void pollMotionSensor() {
     publishMotionState(motionPublished, true);
   }
 
+  const uint32_t now = millis();
+  if (now - motionLastPollMs < MOTION_POLL_INTERVAL_MS) {
+    return;
+  }
+  motionLastPollMs = now;
+
   int16_t ax, ay, az;
   if (!readAccel(ax, ay, az)) return;
 
@@ -485,8 +503,6 @@ void pollMotionSensor() {
   const float gy = ay / 16384.0f - baseAy;
   const float gz = az / 16384.0f - baseAz;
   const float delta = sqrtf(gx * gx + gy * gy + gz * gz);
-
-  const uint32_t now = millis();
 
   // Knock detected
   if (delta >= KNOCK_THRESHOLD_G && (now - motionLastKnockMs) >= KNOCK_COOLDOWN_MS) {
@@ -622,7 +638,7 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
     lastActivityMs = visualizerLastPayloadMs;
     playbackActive = true;
     if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping) {
-      drawVisualizerView(now);
+      visualizerFrameDirty = true;
       needsRedraw = false;
     }
   } else {
@@ -816,6 +832,8 @@ void drawVisualizerView(uint32_t now) {
   drawVisualizerBars(audioLive);
   u8g2.sendBuffer();
   visualizerFrameVisible = true;
+  visualizerFrameDirty = false;
+  visualizerLastRenderMs = now;
 }
 
 void drawVisualizerBars(bool audioLive) {
@@ -878,6 +896,7 @@ void clearVisualizerLevels(bool blankDisplay) {
   visualizerRms = 0;
   visualizerPeak = 0;
   visualizerLastPayloadMs = 0;
+  visualizerFrameDirty = false;
 
   if (blankDisplay) {
     blankVisualizerDisplay();
@@ -890,6 +909,7 @@ void blankVisualizerDisplay() {
     u8g2.sendBuffer();
   }
   visualizerFrameVisible = false;
+  visualizerFrameDirty = false;
 }
 
 void updateDisplayPower(bool wake) {
