@@ -135,7 +135,9 @@ bool isVowel(char c);
 void logPayloadPreview(const uint8_t *payload, size_t length);
 void drawMediaView();
 void drawVisualizerView(uint32_t now);
+void drawVisualizerTitle();
 void drawVisualizerBars(bool audioLive);
+void drawVisualizerPill(uint8_t x, uint8_t top, uint8_t width, uint8_t height);
 uint8_t visualizerTargetValue(uint8_t index, bool audioLive);
 void clearVisualizerLevels(bool blankDisplay = false);
 void blankVisualizerDisplay();
@@ -837,6 +839,7 @@ void drawVisualizerView(uint32_t now) {
   }
 
   u8g2.clearBuffer();
+  drawVisualizerTitle();
   drawVisualizerBars(audioLive);
   u8g2.sendBuffer();
   visualizerFrameVisible = true;
@@ -844,12 +847,24 @@ void drawVisualizerView(uint32_t now) {
   visualizerLastRenderMs = now;
 }
 
+void drawVisualizerTitle() {
+  if (!currentTitle.length()) {
+    return;
+  }
+
+  u8g2.setFont(u8g2_font_4x6_tf);
+  const String title = truncateTextToWidth(currentTitle, 124);
+  const int width = u8g2.getUTF8Width(title.c_str());
+  const int x = max(0, (128 - width) / 2);
+  u8g2.drawUTF8(x, 7, title.c_str());
+}
+
 void drawVisualizerBars(bool audioLive) {
   constexpr uint8_t barWidth = 6;
   constexpr uint8_t barPitch = 8;
-  constexpr uint8_t startX = 1;
-  constexpr uint8_t centerY = 32;
-  constexpr uint8_t maxHalfHeight = 31;
+  constexpr uint8_t startX = 2;
+  constexpr uint8_t centerY = 39;
+  constexpr uint8_t maxHalfHeight = 24;
   bool stillAnimating = false;
 
   for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
@@ -883,11 +898,26 @@ void drawVisualizerBars(bool audioLive) {
     const uint8_t x = startX + i * barPitch;
     const uint8_t top = centerY - halfHeight;
     const uint8_t totalHeight = halfHeight * 2;
-    const uint8_t radius = totalHeight < 6 ? totalHeight / 2 : 3;
-    u8g2.drawRBox(x, top, barWidth, totalHeight, radius);
+    drawVisualizerPill(x, top, barWidth, totalHeight);
   }
 
   visualizerAnimating = stillAnimating;
+}
+
+void drawVisualizerPill(uint8_t x, uint8_t top, uint8_t width, uint8_t height) {
+  if (height <= 6) {
+    const uint8_t centerY = top + height / 2;
+    u8g2.drawDisc(x + 2, centerY, 2);
+    u8g2.drawDisc(x + 3, centerY, 2);
+    return;
+  }
+
+  const uint8_t bottom = top + height - 1;
+  u8g2.drawBox(x, top + 2, width, height - 4);
+  u8g2.drawDisc(x + 2, top + 2, 2);
+  u8g2.drawDisc(x + 3, top + 2, 2);
+  u8g2.drawDisc(x + 2, bottom - 2, 2);
+  u8g2.drawDisc(x + 3, bottom - 2, 2);
 }
 
 uint8_t visualizerTargetValue(uint8_t index, bool audioLive) {
