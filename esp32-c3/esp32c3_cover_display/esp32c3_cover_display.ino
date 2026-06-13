@@ -64,6 +64,7 @@ static String currentArtist;
 static String currentTitle;
 static uint32_t lastActivityMs = 0;
 static bool playbackActive = false;
+static bool visualizerMutedUntilPlayback = true;
 static bool coverPending = false;
 static uint32_t coverPendingSince = 0;
 
@@ -547,9 +548,11 @@ void handleTitlePayload(const uint8_t *payload, size_t length) {
 void handlePlaybackEvent(bool started) {
   playbackActive = started;
   if (started) {
+    visualizerMutedUntilPlayback = false;
     lastActivityMs = millis();
     Serial.println("Playback started");
   } else {
+    visualizerMutedUntilPlayback = true;
     clearVisualizerLevels();
     needsRedraw = true;
     Serial.println("Playback ended");
@@ -610,7 +613,7 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
 
   visualizerLastPayloadMs = millis();
   const bool audioPresent = visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR;
-  if (audioPresent) {
+  if (audioPresent && !visualizerMutedUntilPlayback) {
     lastActivityMs = visualizerLastPayloadMs;
     playbackActive = true;
   }
@@ -742,10 +745,11 @@ void drawVisualizerView(uint32_t now) {
 }
 
 void drawVisualizerBars(bool audioLive) {
-  constexpr uint8_t barWidth = 6;
-  constexpr uint8_t barPitch = 8;
+  constexpr uint8_t barWidth = 5;
+  constexpr uint8_t barPitch = 7;
+  constexpr uint8_t startX = 9;
   constexpr uint8_t baseY = 63;
-  constexpr uint8_t maxBarHeight = 58;
+  constexpr uint8_t maxBarHeight = 57;
   const float bassBoost[VISUALIZER_BIN_COUNT] = {
     1.45f, 1.35f, 1.24f, 1.14f,
     1.05f, 0.99f, 0.94f, 0.90f,
@@ -781,7 +785,7 @@ void drawVisualizerBars(bool audioLive) {
       continue;
     }
 
-    const uint8_t x = i * barPitch + 1;
+    const uint8_t x = startX + i * barPitch;
     const uint8_t top = baseY - height + 1;
     u8g2.drawBox(x, top, barWidth, height);
 
