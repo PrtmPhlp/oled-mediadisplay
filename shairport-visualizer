@@ -152,6 +152,12 @@ def band_weight(index, count):
     return 1.25 - 0.35 * pos
 
 
+def order_bins_for_display(bins, order):
+    if order == "high-to-low":
+        return list(reversed(bins))
+    return bins
+
+
 def zero_payload(args, seq):
     return {
         "rms": 0,
@@ -184,7 +190,7 @@ def visualizer_payload(args, mono, rms, peak, band_probes, analysis_rate, seq):
     return {
         "rms": compress_level(rms, args.rms_gain),
         "peak": compress_level(peak, args.peak_gain),
-        "bins": bins,
+        "bins": order_bins_for_display(bins, args.bin_order),
         "rate": args.fps,
         "seq": seq,
         "ts": time.time(),
@@ -243,6 +249,7 @@ def main():
     parser.add_argument("--band-gain", type=float, default=95.0)
     parser.add_argument("--rms-gain", type=float, default=35.0)
     parser.add_argument("--peak-gain", type=float, default=18.0)
+    parser.add_argument("--bin-order", choices=["high-to-low", "low-to-high"], default="high-to-low")
     parser.add_argument("--topic-suffix", default="visualizer")
     parser.add_argument("--client-id", default="shairport-visualizer")
     parser.add_argument("--mqtt-host")

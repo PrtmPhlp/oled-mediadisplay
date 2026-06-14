@@ -19,7 +19,8 @@ constexpr const char *VISUALIZER_TOPIC = "iotstack/shairport/visualizer";
 
 constexpr const char *FIRMWARE_TAG = "oled-viz-nosourceguard-emptyframe-20260613";
 constexpr uint32_t DISPLAY_TIMEOUT_MS = 5UL * 60UL * 1000UL;  // 5min
-constexpr uint32_t VISUALIZER_STALE_MS = 250;
+constexpr uint32_t VISUALIZER_STALE_MS = 1000;
+constexpr uint32_t VISUALIZER_ZERO_HOLD_MS = 1200;
 constexpr uint32_t VISUALIZER_RENDER_INTERVAL_MS = 33;
 constexpr uint32_t VISUALIZER_DIAG_INTERVAL_MS = 5000;
 constexpr uint32_t VISUALIZER_GAP_WARN_MS = 150;
@@ -94,6 +95,7 @@ static int16_t visualizerDisplayBins[VISUALIZER_BIN_COUNT] = {0};
 static uint8_t visualizerRms = 0;
 static uint8_t visualizerPeak = 0;
 static uint32_t visualizerLastPayloadMs = 0;
+static uint32_t visualizerLastAudioMs = 0;
 static bool visualizerFrameVisible = false;
 static bool visualizerFrameDirty = false;
 static bool visualizerAnimating = false;
@@ -288,8 +290,14 @@ void loop() {
 
   if (activeView == VIEW_VISUALIZER && visualizerFrameVisible && visualizerLastPayloadMs != 0 &&
       (now - visualizerLastPayloadMs) > VISUALIZER_STALE_MS) {
-    clearVisualizerLevels(false);
+    for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
+      visualizerTargetBins[i] = 0;
+    }
+    visualizerRms = 0;
+    visualizerPeak = 0;
+    visualizerLastPayloadMs = 0;
     visualizerFrameDirty = true;
+    visualizerAnimating = true;
     logLine("Visualizer blank: stale");
   }
 
@@ -690,6 +698,13 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
     return;
   }
 
+  uint8_t previousBins[VISUALIZER_BIN_COUNT];
+  for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
+    previousBins[i] = visualizerTargetBins[i];
+  }
+  const uint8_t previousRms = visualizerRms;
+  const uint8_t previousPeak = visualizerPeak;
+
   if (!parseVisualizerPayload(payload, length)) {
     Serial.println("Visualizer payload parse failed");
     return;
@@ -701,6 +716,7 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
 
   const bool audioPresent = visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR;
   if (audioPresent && !visualizerMutedUntilPlayback) {
+    visualizerLastAudioMs = now;
     lastActivityMs = visualizerLastPayloadMs;
     playbackActive = true;
     if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping) {
@@ -708,11 +724,19 @@ void handleVisualizerPayload(const uint8_t *payload, size_t length) {
       visualizerAnimating = true;
       needsRedraw = false;
     }
-  } else {
-    clearVisualizerLevels(false);
-    if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping) {
-      visualizerFrameDirty = true;
+  } else if (activeView == VIEW_VISUALIZER && displayRemoteEnabled && !displaySleeping) {
+    const bool holdPreviousAudio = !audioPresent && !visualizerMutedUntilPlayback &&
+                                   visualizerLastAudioMs != 0 &&
+                                   (now - visualizerLastAudioMs) <= VISUALIZER_ZERO_HOLD_MS;
+    if (holdPreviousAudio) {
+      for (uint8_t i = 0; i < VISUALIZER_BIN_COUNT; i++) {
+        visualizerTargetBins[i] = previousBins[i];
+      }
+      visualizerRms = previousRms;
+      visualizerPeak = previousPeak;
     }
+    visualizerFrameDirty = true;
+    visualizerAnimating = true;
   }
   if (activeView == VIEW_VISUALIZER && !audioPresent) {
     needsRedraw = false;
@@ -885,17 +909,13 @@ void drawMediaView() {
 }
 
 void drawVisualizerView(uint32_t now) {
-  const bool audioLive = playbackActive && visualizerLastPayloadMs != 0 &&
-                         (now - visualizerLastPayloadMs) <= VISUALIZER_STALE_MS &&
-                         (visualizerRms > VISUALIZER_NOISE_FLOOR || visualizerPeak > VISUALIZER_NOISE_FLOOR);
+  const bool audioLive = playbackActive && !visualizerMutedUntilPlayback &&
+                         visualizerLastAudioMs != 0 &&
+                         (now - visualizerLastAudioMs) <= VISUALIZER_STALE_MS;
 
   u8g2.clearBuffer();
   drawVisualizerTitle();
-  if (audioLive) {
-    drawVisualizerBars(true);
-  } else {
-    visualizerAnimating = false;
-  }
+  drawVisualizerBars(audioLive);
   u8g2.sendBuffer();
   visualizerFrameVisible = true;
   visualizerFrameDirty = false;
@@ -980,13 +1000,6 @@ uint8_t visualizerTargetValue(uint8_t index, bool audioLive) {
     return 0;
   }
 
-  const float bassBoost[VISUALIZER_BIN_COUNT] = {
-    1.45f, 1.35f, 1.24f, 1.14f,
-    1.05f, 0.99f, 0.94f, 0.90f,
-    0.86f, 0.83f, 0.80f, 0.78f,
-    0.76f, 0.74f, 0.72f, 0.70f
-  };
-
   int raw = visualizerTargetBins[index] - VISUALIZER_NOISE_FLOOR;
   if (raw < 0) raw = 0;
   if (raw <= 1) {
@@ -994,7 +1007,7 @@ uint8_t visualizerTargetValue(uint8_t index, bool audioLive) {
   }
 
   const float normalized = raw / static_cast<float>(VISUALIZER_MAX_VALUE - VISUALIZER_NOISE_FLOOR);
-  float target = sqrtf(normalized) * VISUALIZER_MAX_VALUE * bassBoost[index];
+  float target = sqrtf(normalized) * VISUALIZER_MAX_VALUE;
 
   if (visualizerRms < 8) {
     target *= 0.45f + visualizerRms * 0.07f;
@@ -1014,6 +1027,7 @@ void clearVisualizerLevels(bool blankDisplay) {
   visualizerRms = 0;
   visualizerPeak = 0;
   visualizerLastPayloadMs = 0;
+  visualizerLastAudioMs = 0;
   visualizerFrameDirty = false;
   visualizerAnimating = false;
 
