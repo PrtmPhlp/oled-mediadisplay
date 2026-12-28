@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Listening Session · Vorschau</title>
+<style>
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101015; color: #f3efe9 }
+body { margin: 0 auto; max-width: 62rem; padding: 2rem 1rem 3rem }
+h1 { margin: .25rem 0 1rem; font-size: clamp(2rem, 7vw, 4rem); letter-spacing: -.06em; font-weight: 650 }
+p { color: #b7b6c4; line-height: 1.5 }
+canvas { display: block; width: 100%; aspect-ratio: 2 / 1; background: #080910; border: 1px solid #383a4c; border-radius: 1rem }
+.controls { margin: 1rem 0; display: flex; flex-wrap: wrap; gap: .75rem; align-items: end }
+label { display: grid; gap: .4rem; font-size: .85rem; color: #dddbe5 }
+button { font: inherit; background: #252634; color: #fff; padding: .6rem .8rem; border: 1px solid #53556a; border-radius: .5rem; min-height: 2.6rem }
+input { accent-color: #b084fa }
+.timeline { flex: 1; min-width: 12rem }
+output { min-width: 4.5rem; font-variant-numeric: tabular-nums }
+</style>
+<main>
+<h1>Listening Session</h1>
+<p>Jeder Beat bewegt den Raum: Kicks schlagen im Rack aus, das Oberlicht pumpt, das Boot läuft im Takt und die Segel fangen die Hi-Hats.</p>
+<canvas id="room" width="1000" height="500" aria-label="Lichtvorschau des Racks und der Nanoleaf-Dreiecke in Bootform"></canvas>
+<div class="controls">
+<button id="play" type="button">Vorschau starten</button>
+<label class="timeline">Testsignal <input id="position" type="range" min="0" max="719" value="0"></label>
+<output id="timestamp">0,00 s</output>
+<label>Raumhelligkeit <input type="range" min="0" max="100" value="100" id="brightness"></label>
+</div>
+<p>Intro ohne Drums bis Sekunde 4, Strophe bis 10, Aufbau bis 14, dann Drop und Refrain bis 24, ruhiger Teil bis 30, danach Stille. Die Animation verwendet ein simuliertes Musiksignal und die Farben des Renderers.</p>
+</main>
+<script>
+const frames = __FRAMES__;
+const markers = __MARKERS__;
+const byId = id => document.getElementById(id);
+const brightness = byId("brightness"), position = byId("position"), play = byId("play");
+const timestamp = byId("timestamp"), ctx = byId("room").getContext("2d");
+let animation = null, startedAt = 0, initialFrame = 0;
+
+function draw() {
+  const frame = frames[position.value];
+  const level = Number(brightness.value) / 100;
+  const color = (index, alpha, boost = 1) => {
+    const channels = frame.slice(index * 6, index * 6 + 6).match(/../g);
+    const rgb = channels.map(channel => Math.min(255, Math.round(parseInt(channel, 16) * level * boost)));
+    return "rgba(" + rgb.join(",") + "," + alpha + ")";
+  };
+  ctx.fillStyle = "#10111a"; ctx.fillRect(0, 0, 1000, 500);
+  ctx.strokeStyle = "#272a38";
+  ctx.beginPath(); ctx.moveTo(0, 423); ctx.lineTo(1000, 423); ctx.stroke();
+  const rackX = 105, rackWidth = 216;
+  for (let index = 0; index < 10; index++) {
+    const x = rackX + index * 22;
+    const glow = ctx.createRadialGradient(x, 164, 3, x, 164, 86);
+    glow.addColorStop(0, color(index + 10, 0.65, 2.8));
+    glow.addColorStop(1, color(index + 10, 0, 2.8));
+    ctx.fillStyle = glow; ctx.fillRect(x - 86, 78, 172, 172);
+  }
+  ctx.fillStyle = "#0a0a11"; ctx.fillRect(90, 177, 245, 253);
+  ctx.strokeStyle = "#5e5960"; ctx.lineWidth = 2; ctx.strokeRect(90, 177, 245, 253);
+  ctx.fillStyle = "#303139";
+  ctx.fillRect(99, 194, 225, 77);
+  ctx.fillRect(99, 294, 225, 52);
+  ctx.fillStyle = "#484147"; ctx.fillRect(107, 143, 207, 32);
+  ctx.fillStyle = "#1c2028"; ctx.fillRect(118, 150, 185, 15);
+  ctx.fillStyle = "#8baa9f"; ctx.fillRect(274, 249, 30, 7);
+  for (let i = 0; i < 13; i++) {
+    ctx.fillStyle = ["#514847", "#403d42", "#302e34"][i % 3];
+    ctx.fillRect(108 + i * 15, 397 - (i % 4) * 4, 12, 31 + (i % 4) * 4);
+  }
+  const rackRows = [279, 177, 379];
+  for (let index = 0; index < 30; index++) {
+    const y = rackRows[Math.floor(index / 10)], x = rackX + (index % 10) * rackWidth / 10;
+    ctx.shadowColor = color(index, 0.85, 2.5);
+    ctx.shadowBlur = index >= 10 && index < 20 ? 30 : 16;
+    ctx.fillStyle = color(index, 1, index >= 20 ? 1.1 : 2.3);
+    ctx.fillRect(x, y, 22, index >= 20 ? 3 : 6);
+  }
+  function triangle(index, x, y, up) {
+    const side = 76, height = 65.8;
+    ctx.shadowColor = color(index + 30, 0.8, 2.5); ctx.shadowBlur = 22;
+    ctx.fillStyle = color(index + 30, 1, 2.5);
+    ctx.strokeStyle = "#51505a";
+    ctx.beginPath();
+    ctx.moveTo(x + 2, y + (up ? height : 0));
+    ctx.lineTo(x + side - 2, y + (up ? height : 0));
+    ctx.lineTo(x + side / 2, y + (up ? 3 : height - 3));
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  for (let index = 0; index < 7; index++) triangle(index, 555 + index * 38, 255, index % 2 === 1);
+  triangle(7, 631, 189, true);
+  triangle(8, 707, 189, true);
+  ctx.shadowBlur = 0;
+  ctx.font = "16px system-ui"; ctx.fillStyle = "#9c9ba9";
+  ctx.fillText("Technics-Rack", 90, 465); ctx.fillText("Nanoleaf-Boot", 555, 465);
+  timestamp.value = (Number(position.value) / 20).toLocaleString("de-DE", {
+    minimumFractionDigits: 2, maximumFractionDigits: 2
+  }) + " s " + markers[position.value];
+}
+function tick(time) {
+  position.value = (initialFrame + Math.floor((time - startedAt) / 50)) % frames.length;
+  draw();
+  animation = requestAnimationFrame(tick);
+}
+for (const input of [brightness, position]) {
+  input.addEventListener("input", () => {
+    initialFrame = Number(position.value); startedAt = performance.now();
+    draw();
+  });
+}
+play.addEventListener("click", () => {
+  if (animation !== null) {
+    cancelAnimationFrame(animation); animation = null; play.textContent = "Vorschau starten";
+  } else {
+    initialFrame = Number(position.value); startedAt = performance.now();
+    animation = requestAnimationFrame(tick); play.textContent = "Pause";
+  }
+});
+draw();
+</script>
+</html>

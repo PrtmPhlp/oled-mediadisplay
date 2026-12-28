@@ -1,0 +1,15 @@
+[Unit]
+Description=Statistikseite zur gehörten Musik
+After=network-online.target
+
+[Service]
+User=dietpi
+ExecStart=/usr/bin/python3 -B /usr/local/bin/stats.py --port 8095
+Restart=on-failure
+RestartSec=30
+Nice=15
+MemoryMax=150M
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

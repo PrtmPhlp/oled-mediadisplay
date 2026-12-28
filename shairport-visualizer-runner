@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+FIFO="${VISUALIZER_FIFO:-/run/shairport-visualizer/audio.pcm}"
+SCRIPT="${VISUALIZER_SCRIPT:-/usr/local/bin/shairport-visualizer.py}"
+CONFIG="${VISUALIZER_CONFIG:-/etc/shairport-sync.conf}"
+RATE="${VISUALIZER_RATE:-48000}"
+CHANNELS="${VISUALIZER_CHANNELS:-2}"
+FORMAT="${VISUALIZER_FORMAT:-S32_LE}"
+ARECORD_DEVICE="${VISUALIZER_ARECORD_DEVICE:-hw:Loopback,1,0}"
+# arecord hands audio over in blocks of this length. Its default of 125 ms would let the
+# analysis see fresh sound only eight times a second, far too coarse for lights on the beat.
+ARECORD_PERIOD_US="${VISUALIZER_ARECORD_PERIOD_US:-10000}"
+ARECORD_BUFFER_US="${VISUALIZER_ARECORD_BUFFER_US:-200000}"
+# 1: do not record the loopback but read the ALSA tap (see asound.conf), which hands over
+# the music as Shairport writes it, ROOM_AHEAD_MS before it is heard. The lights then wait
+# for the sound instead of running after it, so beats need no head start any more.
+EARLY="${VISUALIZER_EARLY:-0}"
+if [[ "$EARLY" == 1 ]]; then
+  FIFO="${VISUALIZER_EARLY_FIFO:-/run/shairport-visualizer/early.pcm}"
+  export ROOM_AHEAD_MS="${ROOM_AHEAD_MS:-140}"
+  export ROOM_BEAT_LEAD_MS="${ROOM_BEAT_LEAD_MS:-0}"
+fi
+
+FPS="${VISUALIZER_FPS:-40}"
+MQTT_FPS="${VISUALIZER_MQTT_FPS:-20}"
+READ_CHUNK="${VISUALIZER_READ_CHUNK:-16384}"
+KEEP_FRAMES="${VISUALIZER_KEEP_FRAMES:-1}"
+STOP_TIMEOUT="${VISUALIZER_STOP_TIMEOUT:-0.8}"
+PAYLOAD_ZERO_HOLD="${VISUALIZER_PAYLOAD_ZERO_HOLD:-0.1}"
+
+CLUB_MODE_DEFAULT="${CLUB_MODE_DEFAULT:-OFF}"
+CLUB_MODE_TOPIC="${CLUB_MODE_TOPIC:-}"
+PARTY_OVERRIDE_DEFAULT="${PARTY_OVERRIDE_DEFAULT:-OFF}"
+PARTY_OVERRIDE_TOPIC="${PARTY_OVERRIDE_TOPIC:-}"
+STROBES_DEFAULT="${STROBES_DEFAULT:-ON}"
+STROBES_TOPIC="${STROBES_TOPIC:-}"
+CLUB_HYPE_GAIN="${CLUB_HYPE_GAIN:-1.15}"
+CLUB_SPARK_GAIN="${CLUB_SPARK_GAIN:-0.85}"
+CLUB_WAVE_SPEED="${CLUB_WAVE_SPEED:-1.0}"
+CLUB_COLOR_GAIN="${CLUB_COLOR_GAIN:-1.28}"
+CLUB_STROBE_GAIN="${CLUB_STROBE_GAIN:-0.62}"
+CLUB_BEAT_SENSITIVITY="${CLUB_BEAT_SENSITIVITY:-1.45}"
+CLUB_GROOVE_GAIN="${CLUB_GROOVE_GAIN:-1.18}"
+CLUB_PALETTE_SHIFT="${CLUB_PALETTE_SHIFT:-1.0}"
+CLUB_COLOR_ROTATION_SPEED="${CLUB_COLOR_ROTATION_SPEED:-1.0}"
+CLUB_COLOR_ROTATION_GAIN="${CLUB_COLOR_ROTATION_GAIN:-1.0}"
+CLUB_COLOR_SPREAD="${CLUB_COLOR_SPREAD:-1.0}"
+CLUB_HARD_FLASH_GAIN="${CLUB_HARD_FLASH_GAIN:-1.0}"
+CLUB_HARD_FLASH_FRAMES="${CLUB_HARD_FLASH_FRAMES:-3}"
+CLUB_HARD_FLASH_COOLDOWN="${CLUB_HARD_FLASH_COOLDOWN:-1.2}"
+CLUB_HARD_FLASH_BLACKOUT="${CLUB_HARD_FLASH_BLACKOUT:-ON}"
+ADAPTIVE_POP_GAIN="${ADAPTIVE_POP_GAIN:-1.0}"
+ADAPTIVE_MID_GROOVE_GAIN="${ADAPTIVE_MID_GROOVE_GAIN:-1.0}"
+ADAPTIVE_MIN_SHOW_ENERGY="${ADAPTIVE_MIN_SHOW_ENERGY:-0.18}"
+PARTY_OVERRIDE_GAIN="${PARTY_OVERRIDE_GAIN:-1.35}"
+PARTY_OVERRIDE_FLASH_GAIN="${PARTY_OVERRIDE_FLASH_GAIN:-1.15}"
+BEAT_GRID_SENSITIVITY="${BEAT_GRID_SENSITIVITY:-1.0}"
+DROP_DETECTOR_GAIN="${DROP_DETECTOR_GAIN:-1.0}"
+
+WLED_IP="${WLED_IP:-}"
+WLED_LED_COUNT="${WLED_LED_COUNT:-90}"
+WLED_COLOR="${WLED_COLOR:-255,158,61}"
+WLED_BASE_BRIGHTNESS="${WLED_BASE_BRIGHTNESS:-8}"
+WLED_MAX_BRIGHTNESS="${WLED_MAX_BRIGHTNESS:-150}"
+WLED_ATTACK="${WLED_ATTACK:-0.45}"
+WLED_RELEASE="${WLED_RELEASE:-0.18}"
+WLED_STEADY_GAIN="${WLED_STEADY_GAIN:-0.10}"
+WLED_TRANSIENT_GAIN="${WLED_TRANSIENT_GAIN:-2.4}"
+WLED_FULLNESS_GAIN="${WLED_FULLNESS_GAIN:-0.55}"
+WLED_CLUB_MAX_BRIGHTNESS="${WLED_CLUB_MAX_BRIGHTNESS:-220}"
+WLED_VIEW_TOPIC="${WLED_VIEW_TOPIC:-iotstack/shairport-extension/view/state}"
+
+NANOLEAF_IP="${NANOLEAF_IP:-}"
+NANOLEAF_TOKEN="${NANOLEAF_TOKEN:-}"
+NANOLEAF_COLOR="${NANOLEAF_COLOR:-$WLED_COLOR}"
+NANOLEAF_BASE_BRIGHTNESS="${NANOLEAF_BASE_BRIGHTNESS:-$WLED_BASE_BRIGHTNESS}"
+NANOLEAF_MAX_BRIGHTNESS="${NANOLEAF_MAX_BRIGHTNESS:-$WLED_MAX_BRIGHTNESS}"
+NANOLEAF_ATTACK="${NANOLEAF_ATTACK:-$WLED_ATTACK}"
+NANOLEAF_RELEASE="${NANOLEAF_RELEASE:-$WLED_RELEASE}"
+NANOLEAF_STEADY_GAIN="${NANOLEAF_STEADY_GAIN:-$WLED_STEADY_GAIN}"
+NANOLEAF_TRANSIENT_GAIN="${NANOLEAF_TRANSIENT_GAIN:-$WLED_TRANSIENT_GAIN}"
+NANOLEAF_FULLNESS_GAIN="${NANOLEAF_FULLNESS_GAIN:-$WLED_FULLNESS_GAIN}"
+NANOLEAF_CLUB_MAX_BRIGHTNESS="${NANOLEAF_CLUB_MAX_BRIGHTNESS:-180}"
+NANOLEAF_FPS="${NANOLEAF_FPS:-12}"
+
+if [[ -e "$FIFO" && ! -p "$FIFO" ]]; then
+  echo "$FIFO exists but is not a FIFO" >&2
+  exit 1
+fi
+
+mkdir -p "$(dirname "$FIFO")"
+if [[ ! -p "$FIFO" ]]; then
+  mkfifo "$FIFO"
+fi
+chmod 0666 "$FIFO"
+
+ARECORD_PID=
+if [[ "$EARLY" != 1 ]]; then
+  arecord \
+    -D "$ARECORD_DEVICE" \
+    --period-time="$ARECORD_PERIOD_US" \
+    --buffer-time="$ARECORD_BUFFER_US" \
+    -f "$FORMAT" \
+    -r "$RATE" \
+    -c "$CHANNELS" \
+    -t raw \
+    > "$FIFO" &
+  ARECORD_PID=$!
+fi
+
+cleanup() {
+  if [[ -n "$ARECORD_PID" ]]; then
+    kill "$ARECORD_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${PYTHON_PID:-}" ]]; then
+    kill "$PYTHON_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+cmd=(
+  /usr/bin/python3 "$SCRIPT"
+  --fifo "$FIFO"
+  --config "$CONFIG"
+  --rate "$RATE"
+  --channels "$CHANNELS"
+  --fps "$FPS"
+  --mqtt-fps "$MQTT_FPS"
+  --read-chunk "$READ_CHUNK"
+  --keep-frames "$KEEP_FRAMES"
+  --stop-timeout "$STOP_TIMEOUT"
+  --payload-zero-hold "$PAYLOAD_ZERO_HOLD"
+  --club-mode-default "$CLUB_MODE_DEFAULT"
+  --party-override-default "$PARTY_OVERRIDE_DEFAULT"
+  --strobes-default "$STROBES_DEFAULT"
+  --club-hype-gain "$CLUB_HYPE_GAIN"
+  --club-spark-gain "$CLUB_SPARK_GAIN"
+  --club-wave-speed "$CLUB_WAVE_SPEED"
+  --club-color-gain "$CLUB_COLOR_GAIN"
+  --club-strobe-gain "$CLUB_STROBE_GAIN"
+  --club-beat-sensitivity "$CLUB_BEAT_SENSITIVITY"
+  --club-groove-gain "$CLUB_GROOVE_GAIN"
+  --club-palette-shift "$CLUB_PALETTE_SHIFT"
+  --club-color-rotation-speed "$CLUB_COLOR_ROTATION_SPEED"
+  --club-color-rotation-gain "$CLUB_COLOR_ROTATION_GAIN"
+  --club-color-spread "$CLUB_COLOR_SPREAD"
+  --club-hard-flash-gain "$CLUB_HARD_FLASH_GAIN"
+  --club-hard-flash-frames "$CLUB_HARD_FLASH_FRAMES"
+  --club-hard-flash-cooldown "$CLUB_HARD_FLASH_COOLDOWN"
+  --club-hard-flash-blackout "$CLUB_HARD_FLASH_BLACKOUT"
+  --adaptive-pop-gain "$ADAPTIVE_POP_GAIN"
+  --adaptive-mid-groove-gain "$ADAPTIVE_MID_GROOVE_GAIN"
+  --adaptive-min-show-energy "$ADAPTIVE_MIN_SHOW_ENERGY"
+  --party-override-gain "$PARTY_OVERRIDE_GAIN"
+  --party-override-flash-gain "$PARTY_OVERRIDE_FLASH_GAIN"
+  --beat-grid-sensitivity "$BEAT_GRID_SENSITIVITY"
+  --drop-detector-gain "$DROP_DETECTOR_GAIN"
+)
+
+if [[ -n "$CLUB_MODE_TOPIC" ]]; then
+  cmd+=(--club-mode-topic "$CLUB_MODE_TOPIC")
+fi
+
+if [[ -n "$PARTY_OVERRIDE_TOPIC" ]]; then
+  cmd+=(--party-override-topic "$PARTY_OVERRIDE_TOPIC")
+fi
+
+if [[ -n "$STROBES_TOPIC" ]]; then
+  cmd+=(--strobes-topic "$STROBES_TOPIC")
+fi
+
+if [[ -n "$WLED_IP" ]]; then
+  cmd+=(
+    --wled-ip "$WLED_IP"
+    --wled-led-count "$WLED_LED_COUNT"
+    --wled-color "$WLED_COLOR"
+    --wled-base-brightness "$WLED_BASE_BRIGHTNESS"
+    --wled-max-brightness "$WLED_MAX_BRIGHTNESS"
+    --wled-attack "$WLED_ATTACK"
+    --wled-release "$WLED_RELEASE"
+    --wled-steady-gain "$WLED_STEADY_GAIN"
+    --wled-transient-gain "$WLED_TRANSIENT_GAIN"
+    --wled-fullness-gain "$WLED_FULLNESS_GAIN"
+    --wled-club-max-brightness "$WLED_CLUB_MAX_BRIGHTNESS"
+  )
+fi
+
+if [[ -n "$NANOLEAF_IP" ]]; then
+  cmd+=(
+    --nanoleaf-ip "$NANOLEAF_IP"
+    --nanoleaf-color "$NANOLEAF_COLOR"
+    --nanoleaf-base-brightness "$NANOLEAF_BASE_BRIGHTNESS"
+    --nanoleaf-max-brightness "$NANOLEAF_MAX_BRIGHTNESS"
+    --nanoleaf-attack "$NANOLEAF_ATTACK"
+    --nanoleaf-release "$NANOLEAF_RELEASE"
+    --nanoleaf-steady-gain "$NANOLEAF_STEADY_GAIN"
+    --nanoleaf-transient-gain "$NANOLEAF_TRANSIENT_GAIN"
+    --nanoleaf-fullness-gain "$NANOLEAF_FULLNESS_GAIN"
+    --nanoleaf-club-max-brightness "$NANOLEAF_CLUB_MAX_BRIGHTNESS"
+    --nanoleaf-fps "$NANOLEAF_FPS"
+  )
+  if [[ -n "$NANOLEAF_TOKEN" ]]; then
+    cmd+=(--nanoleaf-token "$NANOLEAF_TOKEN")
+  fi
+fi
+
+if [[ -n "$WLED_IP" || -n "$NANOLEAF_IP" ]]; then
+  cmd+=(--wled-view-topic "$WLED_VIEW_TOPIC")
+fi
+
+"${cmd[@]}" &
+PYTHON_PID=$!
+
+wait -n $ARECORD_PID "$PYTHON_PID"
+STATUS=$?
+cleanup
+wait $ARECORD_PID "$PYTHON_PID" 2>/dev/null || true
+exit "$STATUS"

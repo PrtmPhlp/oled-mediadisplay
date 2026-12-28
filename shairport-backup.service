@@ -1,0 +1,20 @@
+[Unit]
+Description=Sicherung von Hörtagebuch und Songprofilen auf das NAS
+After=network-online.target
+Wants=network-online.target
+# No login, no backup.
+ConditionPathExists=/etc/shairport-backup.conf
+
+[Service]
+Type=oneshot
+User=dietpi
+EnvironmentFile=-/etc/default/shairport-visualizer
+LoadCredential=rclone:/etc/shairport-backup.conf
+Environment=RCLONE_CONFIG=%d/rclone
+ExecStart=/usr/bin/python3 -B /usr/local/bin/backup.py
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=1h
+Restart=on-failure
+RestartSec=15min
+NoNewPrivileges=yes

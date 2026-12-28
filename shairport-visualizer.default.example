@@ -1,0 +1,26 @@
+# Copy to /etc/default/shairport-visualizer. Every other setting has a default in shairport-visualizer-runner.
+
+# Read the music from the ALSA tap, before it is heard (see asound.conf). Needs pcm_tap.c.
+VISUALIZER_EARLY=1
+
+# The rack: a WLED controller with 90 LEDs, three zones of 30. Empty: off.
+WLED_IP=
+WLED_LED_COUNT=90
+# The speakers: a second WLED controller with 199 LEDs. Leave the line out if there is none.
+#ROOM_SPEAKER_IP=
+
+# Nanoleaf Shapes. For a token hold the power button for 5 to 7 seconds, then within 30 seconds:
+#   curl -X POST http://NANOLEAF_IP:16021/api/v1/new
+NANOLEAF_IP=
+NANOLEAF_TOKEN=
+
+# How long each output takes from the network to the light, in ms.
+ROOM_STRIP_LATENCY_MS=30
+ROOM_WALL_LATENCY_MS=30
+
+# 1: look up unknown songs on YouTube to learn them before they are played through.
+# Check first whether that is allowed where you live and by YouTube's terms.
+ROOM_YOUTUBE=0
+
+# Where the nightly backup goes, an rclone target. Its login is in /etc/shairport-backup.conf.
+#ROOM_BACKUP_TARGET=nas:share/folder

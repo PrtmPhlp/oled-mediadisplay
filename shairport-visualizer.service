@@ -1,0 +1,21 @@
+[Unit]
+Description=Shairport Sync OLED/WLED Visualizer
+Wants=network-online.target
+After=network-online.target sound.target shairport-sync.service
+
+[Service]
+Type=simple
+User=dietpi
+Group=dietpi
+SupplementaryGroups=audio
+RuntimeDirectory=shairport-visualizer
+RuntimeDirectoryMode=0755
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/default/shairport-visualizer
+ExecStart=/usr/local/bin/shairport-visualizer-runner
+Restart=always
+RestartSec=2
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,109 @@
+# Ansicht "Listening Session" (Dashboard listening-session, Ansicht session)
+title: Listening Session
+path: session
+icon: mdi:headphones
+type: sections
+max_columns: 2
+header:
+  layout: responsive
+  badges_position: bottom
+  badges_wrap: wrap
+  card:
+    type: markdown
+    text_only: true
+    content: |-
+      # Listening Session
+      {% set heute = states('sensor.shairport_room_today').split(' · ') %}{% if heute | count == 3 %}Heute **{{ heute[0] }}** Musik, {{ heute[1] }}, {{ heute[2] }}{% else %}Heute lief noch keine Musik{% endif %}
+badges:
+  - {type: entity, entity: sensor.shairport_room_section, name: Phase, icon: "mdi:waveform", color: purple, show_name: true}
+  - {type: entity, entity: sensor.shairport_room_output, name: Regie, icon: "mdi:movie-open", color: deep-orange, show_name: true}
+  - {type: entity, entity: sensor.shairport_sync_hifi_stereo_genre, name: Genre, icon: "mdi:music-box-multiple", color: blue, show_name: true}
+sections:
+  - type: grid
+    cards:
+      - {type: heading, heading: Läuft gerade, heading_style: title, icon: "mdi:music"}
+      - type: media-control
+        entity: media_player.hifi_stereo
+        grid_options: {columns: full}
+      - type: tile
+        entity: sensor.shairport_room_today
+        name: Ganze Statistik öffnen
+        icon: mdi:chart-bar
+        color: deep-orange
+        hide_state: true
+        tap_action: {action: url, url_path: "http://raspberrypi.local:8095"}
+        icon_tap_action: {action: url, url_path: "http://raspberrypi.local:8095"}
+        grid_options: {columns: 12, rows: 1}
+      - {type: heading, heading: Musikregie, heading_style: subtitle, icon: "mdi:tune-vertical"}
+      - {type: tile, entity: sensor.shairport_room_analysis, name: Analyse, icon: "mdi:sine-wave", color: purple, grid_options: {columns: 6, rows: 1}}
+      - {type: tile, entity: sensor.shairport_room_sync, name: Position, icon: "mdi:timeline-clock", color: purple, grid_options: {columns: 6, rows: 1}}
+      - {type: tile, entity: sensor.shairport_room_source, name: Quelle, icon: "mdi:cloud-download", color: blue, grid_options: {columns: 6, rows: 1}}
+      - {type: tile, entity: sensor.shairport_room_progress, name: Abdeckung, icon: "mdi:progress-check", color: blue, grid_options: {columns: 6, rows: 1}}
+      - {type: tile, entity: sensor.shairport_room_library, name: Profile, icon: "mdi:bookshelf", color: blue, grid_options: {columns: 6, rows: 1}}
+      - {type: tile, entity: sensor.shairport_room_runtime, name: Analysedauer, icon: "mdi:timer-outline", color: blue, grid_options: {columns: 6, rows: 1}}
+  - type: grid
+    cards:
+      - {type: heading, heading: Licht, heading_style: title, icon: "mdi:lightbulb-group"}
+      - type: tile
+        entity: switch.shairport_room_listen
+        name: Lichtshow
+        icon: mdi:party-popper
+        color: deep-orange
+        features: [{type: toggle}]
+        features_position: inline
+        grid_options: {columns: 12, rows: 1}
+      - type: tile
+        entity: number.shairport_visualizer_raumhelligkeit
+        name: Raumhelligkeit
+        icon: mdi:brightness-6
+        color: amber
+        features: [{type: numeric-input, style: slider}]
+        features_position: bottom
+        grid_options: {columns: 12, rows: 2}
+      - type: tile
+        entity: select.shairport_room_version
+        name: Regie
+        icon: mdi:movie-open
+        color: purple
+        hide_state: true
+        features: [{type: select-options}]
+        features_position: inline
+        grid_options: {columns: 12, rows: 1}
+      - type: tile
+        entity: light.nanoleaf
+        name: Nanoleaf
+        tap_action: {action: more-info}
+        grid_options: {columns: 6, rows: 1}
+      - type: tile
+        entity: switch.shairport_room_strobes
+        name: Strobes
+        color: yellow
+        tap_action: {action: toggle}
+        grid_options: {columns: 6, rows: 1}
+      - {type: heading, heading: Display, heading_style: subtitle, icon: "mdi:monitor-small"}
+      - type: tile
+        entity: select.esp32_c3_mediadisplay_oled_ansicht
+        name: Ansicht
+        color: teal
+        hide_state: true
+        features: [{type: select-options}]
+        features_position: inline
+        grid_options: {columns: 12, rows: 1}
+      - type: tile
+        entity: select.esp32_c3_mediadisplay_oled_fortschritt
+        name: Fortschritt
+        color: teal
+        hide_state: true
+        features: [{type: select-options}]
+        features_position: inline
+        grid_options: {columns: 12, rows: 1}
+  - type: grid
+    column_span: 2
+    cards:
+      - {type: heading, heading: Protokoll, heading_style: subtitle, icon: "mdi:history"}
+      - type: logbook
+        hours_to_show: 3
+        entities:
+          - sensor.shairport_room_event
+          - select.shairport_room_version
+        grid_options: {columns: full, rows: 6}
