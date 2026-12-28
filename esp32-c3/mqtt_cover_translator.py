@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""MQTT shairport forwarder with retain=True and cover conversion."""
+"""MQTT shairport forwarder with retain=True and cover conversion.
+
+The high-frequency visualizer stream stays on its original topic and is not
+repeated below the extension topic.
+"""
 
 import argparse
 import io
@@ -32,6 +36,9 @@ class CoverTranslator:
 
     def _on_connect(self, client, userdata, flags, reason_code, properties):
         print(f"Connected: {reason_code}")
+        visualizer_topic = f"{self.args.topic_out}/visualizer"
+        client.publish(visualizer_topic, b"", retain=True)
+        print(f"Cleared retained visualizer frame from {visualizer_topic}")
         client.subscribe(self.args.topic_in)
         print(f"Subscribed to {self.args.topic_in}")
 
@@ -43,6 +50,11 @@ class CoverTranslator:
 
         subtopic = msg.topic[len(topic_in_base) + 1:]
         new_topic = f"{self.args.topic_out}/{subtopic}"
+
+        # The ESP subscribes to the original live stream directly. Forwarding
+        # it would duplicate every frame and retain a stale visualizer frame.
+        if subtopic == "visualizer":
+            return
 
         # Special handling for cover: convert to bitmap and publish as cover_mono
         if subtopic == "cover":
