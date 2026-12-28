@@ -1,6 +1,8 @@
 # AirPlay light show
 
-![Title and cover on the amplifier](display/display.jpg)
+![The light show in a drawn room](show.webp)
+
+*Simulation: the lights are computed by the real show code, the room is drawn.*
 
 Lights up a room to AirPlay music: an LED rack, two speakers, nine Nanoleaf triangles and a small OLED display. Runs on a Raspberry Pi 4 next to Shairport Sync.
 
